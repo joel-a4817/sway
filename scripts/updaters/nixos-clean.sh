@@ -21,8 +21,6 @@ sudo nix-collect-garbage -d
 
 sudo nix store optimise
 
-rm -f ~/.local/state/battery-interval-swaynag.log
-
 touch "'"$RESULT_FILE"'"
 ' &
 
