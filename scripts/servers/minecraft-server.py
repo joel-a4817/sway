@@ -1264,7 +1264,54 @@ def prepare_sync_receiver():
     print("Minecraft Syncthing receiver is resumed and locally current.")
     return 0
 
+def start_group(requested):
+    """Reconcile local running worlds before adding or transferring worlds.
+
+    Called while the existing cluster transition lock is held. All running
+    local worlds are stopped and published first; no world starts unless the
+    entire shared folder has converged. No hardcoded server combinations.
+    """
+    requested=list(dict.fromkeys(requested))
+    available=set(available_servers())
+    unknown=[name for name in requested if name not in available]
+    if unknown:raise RuntimeError("Unknown server(s): "+", ".join(unknown))
+    local=running_servers()
+    additions=[name for name in requested if name not in local]
+    if not additions:
+        for name in requested:print(f"{name} is already running locally.")
+        return
+    wanted=list(dict.fromkeys(local+requested))
+    if local:
+        print("Stopping local worlds for a clean multi-server transition: "+", ".join(local),flush=True)
+        for name in local:
+            stop(name)
+        remaining=running_servers()
+        if remaining:raise RuntimeError("Local servers did not stop cleanly: "+", ".join(remaining))
+    # Stop() publishes and verifies each generation. This final barrier also
+    # catches any pending folder errors before restarting any world.
+    ensure_syncthing_resumed_and_current(cluster=True)
+    print("Minecraft snapshots synchronized. Starting: "+", ".join(wanted),flush=True)
+    started=[]
+    try:
+        for name in wanted:
+            _start_single(name)
+            if not active(name):raise RuntimeError(f"{name} did not become active")
+            started.append(name)
+    except Exception:
+        # Never leave a partially restarted group running after a failed
+        # transition. Use the ordinary clean-stop backup/handover path.
+        for name in reversed(started):
+            if active(name):
+                try:stop(name)
+                except Exception as error:
+                    print(f"Could not safely stop {name} during rollback: {error}",file=sys.stderr)
+        raise
+
 def start(name=None):
+    name=select_server(name,"start")
+    return start_group([name])
+
+def _start_single(name=None):
     global CRITICAL
     name=select_server(name,"start");ensure_dependencies(name)
     local=running_servers()
@@ -1736,7 +1783,7 @@ def main():
             available=set(available_servers())
             unknown=[x for x in requested if x not in available]
             if unknown: raise RuntimeError("Unknown server(s): "+", ".join(unknown))
-            for name in requested:start(name)
+            start_group(requested)
         elif a.action=="stop":
             if not requested:
                 requested=running_servers()
