@@ -1252,13 +1252,13 @@ def safety_backup(name,source,kind):
     return path
 
 def ensure_syncthing_resumed_and_current(cluster=False):
-    if running_servers():raise RuntimeError("Refusing to resume Syncthing while Minecraft is running")
+    # Live worlds are outside the shared Syncthing folder. Only stopped snapshots
+    # and generations are synchronized, so unrelated servers may remain running.
     syncthing_resume()
     (syncthing_wait_cluster if cluster else syncthing_wait_local)()
 
 def prepare_sync_receiver():
     """Put a stopped peer into a verified receiving state for handover."""
-    if running_servers():raise RuntimeError("Cannot prepare sync while a local Minecraft server is running")
     ensure_dependencies()
     ensure_syncthing_resumed_and_current(cluster=False)
     print("Minecraft Syncthing receiver is resumed and locally current.")
@@ -1269,9 +1269,7 @@ def start(name=None):
     name=select_server(name,"start");ensure_dependencies(name)
     local=running_servers()
     _,_,_,local_owner=server_paths(name)
-    if local:
-        if name in local:print(f"{name} is already running locally.");return
-        raise RuntimeError("Another local Minecraft server is already running: "+", ".join(local))
+    if name in local:print(f"{name} is already running locally.");return
     if local_owner.exists():
         # Complete interrupted ownership automatically. A toggle must converge to
         # the requested state without requiring a second manual Stop command.
@@ -1290,6 +1288,7 @@ def start(name=None):
         remote_servers=[item for item in names if not item.startswith("floating=") and item!="transitioning"]
         if "transitioning" in names:raise RuntimeError(f"Peer transition already in progress on {label}")
         for remote_name in remote_servers:
+            if remote_name != name:continue
             old=(read_handover(remote_name) or {}).get("generation")
             print(f"Stopping remote server {remote_name} on {label}...")
             r=ssh(address,["stop",remote_name,"--remote"])
@@ -1297,11 +1296,13 @@ def start(name=None):
             match=re.search(r"HANDOVER ([0-9a-f]{32})",r.stdout or "")
             generation=match.group(1) if match else None
             expected[remote_name]=(old,generation)
-        if remote_servers:
+        if name in remote_servers:
             last_text=None;last_progress=time.monotonic();idle_timeout=300
             while True:
                 _,_,text,_=query_group([address],["status","--machine"])
-                if text=="stopped":break
+                fields=text.split()
+                if fields and fields[0]=="stopped":break
+                if fields and fields[0]=="running" and name not in fields[1:]:break
                 if text!=last_text:last_text=text;last_progress=time.monotonic()
                 elif time.monotonic()-last_progress>=idle_timeout:
                     raise RuntimeError(f"Peer {label} made no stop/handover progress for {idle_timeout}s; status={text!r}")
@@ -1352,7 +1353,11 @@ def start(name=None):
         if paused.get("generation")!=record.get("generation"):raise RuntimeError("Handover changed while acquiring ownership")
         atomic_mirror(snapshot,runtime);verify_identical(snapshot,runtime,"pre-start runtime")
         ensure_runtime_rcon(name,runtime)
-        network_prepare();owner.parent.mkdir(parents=True,exist_ok=True)
+        # A single floating IP cannot be assigned to both laptops. A second
+        # laptop can host a different world via its own LAN/Tailscale address.
+        peer_floating=any(any(x.startswith("floating=") for x in names) for _,_,names in found)
+        if not peer_floating and not floating_present():network_prepare()
+        owner.parent.mkdir(parents=True,exist_ok=True)
         write_json_atomic(owner,{"server":name,"host":local_node_name(),"started":dt.datetime.now(dt.timezone.utc).isoformat()})
         run(["sudo","systemctl","reset-failed",unit(name)],check=False,capture=True)
         r=run(["sudo","systemctl","start",unit(name)],check=False,capture=True)
@@ -1374,9 +1379,12 @@ def start(name=None):
                 runtime_backup_once(name)
                 start_runtime_backup_loop(name)
                 start_pressure_watchdog(name)
+                # The live runtime is /srv/minecraft, not in the synced snapshot.
+                # Resume so stopped worlds and peer backups keep converging.
+                syncthing_resume()
                 CRITICAL=False
                 print(f"Live local runtime backup: protected immediately, then every {RUNTIME_BACKUP_INTERVAL//60} minutes.")
-                print("Syncthing is paused until the server is stopped and snapshotted.");return
+                print("Syncthing resumed; live world data stays in the local runtime until a clean stop.");return
             if time.monotonic()-last_progress>=idle_timeout:
                 raise RuntimeError(f"{name} made no startup progress for {idle_timeout}s (active={is_active}, port_busy={is_busy})")
             time.sleep(1)
@@ -1384,10 +1392,10 @@ def start(name=None):
         run(["sudo","systemctl","stop",unit(name)],check=False)
         try:owner.unlink()
         except FileNotFoundError:pass
-        network_restore();CRITICAL=False
-        if not running_servers():
-            try:ensure_syncthing_resumed_and_current()
-            except Exception as error:print(f"Could not restore Syncthing after failed start: {error}",file=sys.stderr)
+        if not running_servers():network_restore()
+        CRITICAL=False
+        try:ensure_syncthing_resumed_and_current()
+        except Exception as error:print(f"Could not restore Syncthing after failed start: {error}",file=sys.stderr)
         raise
 
 def stop(name=None,remote=False):
@@ -1532,15 +1540,10 @@ def restore_backup(name=None,requested=None):
     # the normal lifecycle so RCON save, backup, generation and handover all run.
     # Never silently stop an unrelated server.
     local_running=running_servers()
-    unrelated=[x for x in local_running if x!=name]
-    remote_selected=[];remote_unrelated=[]
+    remote_selected=[]
     for _,address,names in found:
       clean=[x for x in names if not x.startswith("floating=") and x!="transitioning"]
       if name in clean:remote_selected.append(address)
-      remote_unrelated.extend((address,x) for x in clean if x!=name)
-    if unrelated or remote_unrelated:
-      details=[f"local:{x}" for x in unrelated]+[f"{address}:{x}" for address,x in remote_unrelated]
-      raise RuntimeError("Refusing restore while another server is running: "+", ".join(details))
     for address in remote_selected:
       result=ssh(address,["stop",name,"--remote"])
       if result.returncode:raise RuntimeError((result.stdout or "").strip() or f"remote stop failed for {name}")
@@ -1563,7 +1566,9 @@ def restore_backup(name=None,requested=None):
         generation=publish_generation(name,runtime,"backup-restore")
         record=write_handover(name,snapshot,"backup-restore");record.update({"generation":generation["generation"],"generation_archive_sha256":generation["archive_sha256"],"publisher":generation["publisher"]});write_json_atomic(handover_path(name),record)
         write_restore_phase(name,"committed",stage=str(stage),rollback=str(rollback),generation=generation["generation"])
-        owner.unlink(missing_ok=True);fsync_directory(owner.parent);network_restore();syncthing_resume();syncthing_wait_cluster();verify_generation_on_peers(name,generation)
+        owner.unlink(missing_ok=True);fsync_directory(owner.parent)
+        if not running_servers():network_restore()
+        syncthing_resume();syncthing_wait_cluster();verify_generation_on_peers(name,generation)
         write_restore_phase(name,"replicated",stage=str(stage),rollback=str(rollback),generation=generation["generation"]);prune_backup_storage(name)
       except Exception:
         phase="unknown"
@@ -1728,11 +1733,10 @@ def main():
         requested=parse_names(a.server)
         if a.action=="start":
             if not requested: requested=[select_server(None,"start")]
-            if len(requested)!=1: raise RuntimeError("Exactly one Minecraft server may be started at a time")
             available=set(available_servers())
             unknown=[x for x in requested if x not in available]
             if unknown: raise RuntimeError("Unknown server(s): "+", ".join(unknown))
-            start(requested[0])
+            for name in requested:start(name)
         elif a.action=="stop":
             if not requested:
                 requested=running_servers()
