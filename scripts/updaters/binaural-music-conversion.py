@@ -1,7 +1,8 @@
-#!/home/joel/.local/share/uv/tools/demucs/bin/python
-"""Binaural Playlist Conversion using Demucs + MuS3D (360° 3D stereo zones, timed P0135 SOFA) and ALAC output."""
+#!/usr/bin/env -S uv run --project ~/Mus3D python
+"""Portable Binaural Playlist Conversion using Demucs + MuS3D (hardware-adaptive threading/device, repo-driven taxonomy, continuous spherical HRIR interpolation, 360° 3D stereo zones) and ALAC output."""
 
 import argparse
+import getpass
 import hashlib
 import json
 import os
@@ -12,29 +13,92 @@ import sys
 import tempfile
 import termios
 import tty
+import warnings
 from math import gcd
 from pathlib import Path
 
-# Ensure user/Nix binary directories are always on PATH even when launched directly from Sway
-_EXTRA_PATHS = [
-    str(Path.home() / '.local/bin'),
-    str(Path.home() / '.local/share/uv/tools/demucs/bin'),
-    str(Path.home() / '.nix-profile/bin'),
-    '/etc/profiles/per-user/joel/bin',
-    '/run/current-system/sw/bin',
-]
-os.environ['PATH'] = ':'.join(
-    p for p in _EXTRA_PATHS + os.environ.get('PATH', '').split(':') if p
-)
+warnings.filterwarnings('ignore', category=UserWarning)
+warnings.filterwarnings('ignore', category=FutureWarning)
+warnings.filterwarnings('ignore', category=SyntaxWarning)
+
+
+def detect_physical_cores() -> int:
+    """Dynamically detect physical CPU cores across Linux/macOS/Windows without hardcoding."""
+    try:
+        core_ids = set()
+        for cpu_dir in Path('/sys/devices/system/cpu').glob('cpu[0-9]*'):
+            pkg_file = cpu_dir / 'topology/physical_package_id'
+            core_file = cpu_dir / 'topology/core_id'
+            if pkg_file.is_file() and core_file.is_file():
+                core_ids.add((pkg_file.read_text().strip(), core_file.read_text().strip()))
+        if core_ids:
+            return max(1, len(core_ids))
+    except Exception:
+        pass
+    try:
+        import psutil
+        phys = psutil.cpu_count(logical=False)
+        if phys:
+            return max(1, int(phys))
+    except Exception:
+        pass
+    logical = os.cpu_count() or 2
+    return max(1, logical // 2 if logical >= 4 else logical)
+
+
+def configure_environment():
+    """Dynamically configure user/Nix paths, physical CPU thread count, and SSL CA certificates."""
+    user = os.environ.get('USER') or getpass.getuser()
+    extra_paths = [
+        str(Path.home() / '.local/bin'),
+        str(Path.home() / '.local/share/uv/tools/demucs/bin'),
+        str(Path.home() / '.nix-profile/bin'),
+        f'/etc/profiles/per-user/{user}/bin',
+        '/run/current-system/sw/bin',
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+    ]
+    existing = os.environ.get('PATH', '').split(':')
+    os.environ['PATH'] = ':'.join(dict.fromkeys(p for p in extra_paths + existing if p and Path(p).is_dir()))
+
+    threads = str(detect_physical_cores())
+    os.environ.setdefault('OMP_NUM_THREADS', threads)
+    os.environ.setdefault('MKL_NUM_THREADS', threads)
+    os.environ.setdefault('OPENBLAS_NUM_THREADS', threads)
+
+    if not (os.environ.get('SSL_CERT_FILE') and Path(os.environ['SSL_CERT_FILE']).is_file()):
+        candidates = [
+            '/etc/ssl/certs/ca-bundle.crt',
+            '/etc/ssl/certs/ca-certificates.crt',
+            '/etc/pki/tls/certs/ca-bundle.crt',
+            '/etc/ssl/cert.pem',
+        ]
+        for c in candidates:
+            if Path(c).is_file():
+                os.environ['SSL_CERT_FILE'] = c
+                os.environ.setdefault('REQUESTS_CA_BUNDLE', c)
+                break
+        else:
+            try:
+                import certifi
+                os.environ['SSL_CERT_FILE'] = certifi.where()
+                os.environ.setdefault('REQUESTS_CA_BUNDLE', certifi.where())
+            except ImportError:
+                pass
+
+
+configure_environment()
 
 import h5py
 import numpy as np
 import soundfile as sf
 from scipy.signal import fftconvolve, resample_poly
+from scipy.spatial import ConvexHull, cKDTree
 
-MUSIC = Path.home() / 'Music'
-DEMUCS_ROOT = Path.home() / 'separated'
-MUS3D_DIR = Path.home() / 'Mus3D'
+MUSIC = Path(os.environ.get('BINAURAL_MUSIC_DIR', str(Path.home() / 'Music'))).expanduser()
+DEMUCS_ROOT = Path(os.environ.get('BINAURAL_STEMS_DIR', str(Path.home() / 'separated'))).expanduser()
+MUS3D_DIR = Path(os.environ.get('MUS3D_DIR', str(Path.home() / 'Mus3D'))).expanduser()
+DEMUCS_MODEL = os.environ.get('DEMUCS_MODEL', 'htdemucs')
 EXTS = {'.m4a', '.aac', '.mp3', '.flac', '.wav', '.ogg', '.opus'}
 
 # Core 3D zones: (center_azimuth_deg, stereo_width_deg, elevation_deg, distance_m)
@@ -44,15 +108,16 @@ CORE_STAGE = {
     'drums': (180.0, 70.0, -5.0, 3.1),     # Rear surround arc (-145° to +145°), grounded
     'bass': (38.0, 16.0, -12.0, 2.6),      # Front-left grounded low-end zone
 }
+
 SPEED = 343.0
 DEFAULT_SOFA = Path.home() / 'Documents/prefs/audio/P0135/HRTF/HRTF/96kHz/P0135_FreeFieldComp_96kHz.sofa'
 SILENCE_DBFS = -55.0
 
-MUS3D_WORKER_CODE = 'import json\nimport os\nimport sys\nfrom pathlib import Path\n\ntry:\n    import certifi\n    os.environ.setdefault("SSL_CERT_FILE", certifi.where())\n    os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())\nexcept Exception:\n    pass\n\nimport numpy as np\nimport soundfile as sf\nimport torch\nimport torchaudio\n\nREPO_ROOT = Path(__file__).resolve().parent\nsys.path.insert(0, str(REPO_ROOT / "src"))\n\nfrom source_embedding_generator import protocol\nfrom source_embedding_generator.separator_io import load_separator, load_seg\nfrom classifiers.stem_classifier import StemClassifier\nfrom utils.torch_common import set_seed\n\nSAMPLE_RATE = 44100\nCHUNK_SEC = 10.0\nOVERLAP_SEC = 2.0\n\n\ndef slug(name: str) -> str:\n    keep = [c if (c.isalnum() or c in "-_") else "_" for c in name]\n    return "".join(keep).strip("_").replace("__", "_") or "source"\n\n\n@torch.no_grad()\ndef main():\n    other_wav = Path(sys.argv[1])\n    out_dir = Path(sys.argv[2])\n    out_dir.mkdir(parents=True, exist_ok=True)\n\n    ckpts = REPO_ROOT / "checkpoints"\n    device = "cuda" if torch.cuda.is_available() else "cpu"\n\n    seg = load_seg(str(ckpts / "SEG_mixemb"), device=device, use_ema=False)\n    seg.separator = load_separator(str(ckpts / "BS-Locoformer_query"), device=device, use_ema=False)\n    seg.sep_steps = None\n    seg.sep_churn = 0.0\n    clf = StemClassifier.load(str(ckpts / "classifiers/stem_classifier_pcatrain.pkl"))\n    clf.check_basis(seg)\n\n    data, sr = sf.read(str(other_wav), dtype="float32", always_2d=True)\n    wav = torch.from_numpy(data.T)\n    if sr != SAMPLE_RATE:\n        wav = torchaudio.functional.resample(wav, sr, SAMPLE_RATE)\n    wav = wav[:2] if wav.shape[0] >= 2 else wav.repeat(2, 1)\n\n    total_samples = wav.shape[-1]\n    chunk_samples = int(CHUNK_SEC * SAMPLE_RATE)\n    ov_samples = int(OVERLAP_SEC * SAMPLE_RATE)\n    hop_samples = chunk_samples - ov_samples\n\n    mono_full = wav.mean(0, keepdim=True)\n    if total_samples <= chunk_samples:\n        disc_seg = torch.nn.functional.pad(mono_full, (0, chunk_samples - total_samples))\n    else:\n        energies = mono_full.squeeze(0).unfold(0, chunk_samples, hop_samples).pow(2).mean(dim=1)\n        best_idx = int(torch.argmax(energies).item())\n        start_i = best_idx * hop_samples\n        disc_seg = mono_full[:, start_i:start_i + chunk_samples]\n\n    set_seed(42)\n    run = seg.inference(\n        disc_seg.unsqueeze(0).to(device),\n        level=protocol.LEVEL_TRACK,\n        max_steps=16,\n        steps=32,\n        churn=0.1,\n        audio=False,\n    )\n\n    raw_names = list(clf.predict(run["emb"], "track"))\n    if not raw_names or run["n"] == 0:\n        (out_dir / "manifest.json").write_text(json.dumps([]))\n        return\n\n    counts = {}\n    names = []\n    for nm in raw_names:\n        s = slug(nm)\n        counts[s] = counts.get(s, 0) + 1\n        names.append(s if counts[s] == 1 else f"{s}_{counts[s]}")\n\n    num_sources = len(names)\n    accum = np.zeros((num_sources, 2, total_samples), dtype=np.float64)\n    weights = np.zeros(total_samples, dtype=np.float64)\n\n    starts = list(range(0, max(1, total_samples - chunk_samples + 1), hop_samples))\n    if starts[-1] + chunk_samples < total_samples:\n        starts.append(max(0, total_samples - chunk_samples))\n\n    for idx, s_idx in enumerate(starts):\n        e_idx = min(total_samples, s_idx + chunk_samples)\n        seg_len = e_idx - s_idx\n        chunk = wav[:, s_idx:e_idx]\n        if seg_len < chunk_samples:\n            chunk = torch.nn.functional.pad(chunk, (0, chunk_samples - seg_len))\n\n        audio = seg.separate(chunk.unsqueeze(0).to(device), run)\n        est = audio["est"][:, :, :seg_len].detach().float().cpu().numpy()\n\n        win = np.ones(seg_len, dtype=np.float64)\n        if idx > 0 and ov_samples > 0:\n            fi = min(ov_samples, seg_len)\n            win[:fi] *= 0.5 * (1.0 - np.cos(np.pi * np.arange(fi) / fi))\n        if idx < len(starts) - 1 and ov_samples > 0:\n            fo = min(ov_samples, seg_len)\n            win[-fo:] *= 0.5 * (1.0 + np.cos(np.pi * np.arange(fo) / fo))\n\n        accum[:, :, s_idx:e_idx] += est * win[None, None, :]\n        weights[s_idx:e_idx] += win\n\n    valid = weights > 1e-8\n    accum[:, :, valid] /= weights[None, None, valid]\n\n    manifest = []\n    for i, nm in enumerate(names):\n        out_path = out_dir / f"{nm}.wav"\n        sf.write(str(out_path), accum[i].T, SAMPLE_RATE, format="WAV", subtype="PCM_24")\n        manifest.append({"name": nm, "path": str(out_path)})\n\n    (out_dir / "manifest.json").write_text(json.dumps(manifest))\n    print(f"MuS3D full-track discovered {num_sources} sources: {\', \'.join(names)}", flush=True)\n\n\nif __name__ == "__main__":\n    main()\n'
+MUS3D_WORKER_CODE = 'import warnings\nwarnings.filterwarnings("ignore", category=UserWarning)\nwarnings.filterwarnings("ignore", category=FutureWarning)\nwarnings.filterwarnings("ignore", category=SyntaxWarning)\n\nimport contextlib\nimport io\nimport json\nimport os\nimport re\nimport sys\nimport time\nfrom pathlib import Path\n\n\ndef detect_physical_cores() -> int:\n    """Dynamically detect physical CPU cores across Linux/macOS/Windows without hardcoding."""\n    try:\n        # Linux /sys topology (works accurately on NixOS, Ubuntu, etc.)\n        core_ids = set()\n        for cpu_dir in Path("/sys/devices/system/cpu").glob("cpu[0-9]*"):\n            pkg_file = cpu_dir / "topology/physical_package_id"\n            core_file = cpu_dir / "topology/core_id"\n            if pkg_file.is_file() and core_file.is_file():\n                core_ids.add((pkg_file.read_text().strip(), core_file.read_text().strip()))\n        if core_ids:\n            return max(1, len(core_ids))\n    except Exception:\n        pass\n    try:\n        import psutil\n        phys = psutil.cpu_count(logical=False)\n        if phys:\n            return max(1, int(phys))\n    except Exception:\n        pass\n    logical = os.cpu_count() or 2\n    return max(1, logical // 2 if logical >= 4 else logical)\n\n\nNUM_THREADS = detect_physical_cores()\nos.environ.setdefault("OMP_NUM_THREADS", str(NUM_THREADS))\nos.environ.setdefault("MKL_NUM_THREADS", str(NUM_THREADS))\n\ntry:\n    import certifi\n    os.environ.setdefault("SSL_CERT_FILE", certifi.where())\n    os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())\nexcept Exception:\n    pass\n\nimport numpy as np\nimport soundfile as sf\nimport torch\nimport torchaudio\n\ntorch.set_num_threads(NUM_THREADS)\n\nREPO_ROOT = Path(__file__).resolve().parent\nsys.path.insert(0, str(REPO_ROOT / "src"))\n\nfrom source_embedding_generator import protocol\nfrom source_embedding_generator.separator_io import load_separator, load_seg\nfrom classifiers.stem_classifier import StemClassifier\nfrom utils.torch_common import set_seed\n\nSAMPLE_RATE = 44100\nCHUNK_SEC = 10.0\nOVERLAP_SEC = 1.0\n\n\ndef slug(name: str) -> str:\n    keep = [c if (c.isalnum() or c in "-_") else "_" for c in name]\n    return "".join(keep).strip("_").replace("__", "_") or "source"\n\n\ndef resolve_repo_bleed_map(clf) -> dict[str, str]:\n    core_groups = {"vocals", "drums", "bass"}\n    bleed_map: dict[str, str] = {}\n\n    raw_labels = []\n    for attr_name in ("classes_", "labels", "track_names", "stem_names", "names", "class_names"):\n        val = getattr(clf, attr_name, None)\n        if isinstance(val, (list, tuple, np.ndarray)):\n            raw_labels.extend(str(x) for x in val)\n        elif isinstance(val, dict):\n            raw_labels.extend(str(k) for k in val.keys())\n            raw_labels.extend(str(v) for v in val.values())\n\n    for obj in (clf, protocol):\n        for attr_name in dir(obj):\n            if any(k in attr_name.lower() for k in ("track_to_stem", "stem_to_track", "taxonomy", "hierarchy", "groups", "stem_map")):\n                mapping = getattr(obj, attr_name, None)\n                if isinstance(mapping, dict):\n                    for k, v in mapping.items():\n                        ks, vs = slug(str(k)), slug(str(v))\n                        if vs in core_groups:\n                            bleed_map[ks] = vs\n                        elif ks in core_groups and isinstance(v, (list, tuple, set)):\n                            for item in v:\n                                bleed_map[slug(str(item))] = ks\n\n    for sub in ("src", "dataset", "configs"):\n        base_dir = REPO_ROOT / sub\n        if not base_dir.is_dir():\n            continue\n        for fpath in base_dir.rglob("*"):\n            if fpath.suffix not in (".json", ".py", ".yaml", ".yml") or fpath.stat().st_size > 512_000:\n                continue\n            try:\n                text = fpath.read_text(encoding="utf-8", errors="ignore")\n            except Exception:\n                continue\n            if fpath.suffix == ".json":\n                try:\n                    data = json.loads(text)\n                    if isinstance(data, dict):\n                        for k, v in data.items():\n                            ks = slug(str(k))\n                            if ks in core_groups and isinstance(v, list):\n                                for item in v:\n                                    bleed_map[slug(str(item))] = ks\n                            elif isinstance(v, str) and slug(v) in core_groups:\n                                bleed_map[ks] = slug(v)\n                except Exception:\n                    pass\n            elif fpath.suffix == ".py" and any(w in text for w in ("vocals", "drums", "bass")):\n                for grp in core_groups:\n                    for m in re.finditer(rf"""[\'"]{grp}[\'"]\\s*:\\s*\\[([^\\]]+)\\]""", text, re.IGNORECASE):\n                        for item in re.findall(r"""[\'"]([^\'"]+)[\'"]""", m.group(1)):\n                            bleed_map[slug(item)] = grp\n                    for m in re.finditer(rf"""[\'"]([^\'"]+)[\'"]\\s*:\\s*[\'"]{grp}[\'"]""", text, re.IGNORECASE):\n                        bleed_map[slug(m.group(1))] = grp\n\n    for lbl in raw_labels:\n        s = slug(lbl)\n        if s in bleed_map:\n            continue\n        if s in core_groups:\n            bleed_map[s] = s\n        elif any(k in s for k in ("vocal", "singer", "choir", "voice", "speech", "rap")):\n            bleed_map[s] = "vocals"\n        elif any(k in s for k in ("drum", "kick", "snare", "cymbal", "hi_hat", "hihat", "overhead", "tom")):\n            bleed_map[s] = "drums"\n        elif s.startswith("bass_") or s.endswith("_bass") or s in ("bass", "contrabass"):\n            bleed_map[s] = "bass"\n\n    return bleed_map\n\n\n@torch.no_grad()\ndef main():\n    other_wav = Path(sys.argv[1])\n    out_dir = Path(sys.argv[2])\n    out_dir.mkdir(parents=True, exist_ok=True)\n\n    ckpts = REPO_ROOT / "checkpoints"\n    if torch.cuda.is_available():\n        device = "cuda"\n        hw_desc = f"CUDA ({torch.cuda.get_device_name(0)})"\n    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():\n        device = "mps"\n        hw_desc = "Apple MPS"\n    else:\n        device = "cpu"\n        hw_desc = f"CPU ({NUM_THREADS} threads)"\n\n    t0 = time.time()\n    print(f"  [MuS3D] Loading models on {hw_desc}...", end="", flush=True)\n    with contextlib.redirect_stdout(io.StringIO()):\n        seg = load_seg(str(ckpts / "SEG_mixemb"), device=device, use_ema=False)\n        seg.separator = load_separator(str(ckpts / "BS-Locoformer_query"), device=device, use_ema=False)\n        seg.sep_steps = None\n        seg.sep_churn = 0.0\n        clf = StemClassifier.load(str(ckpts / "classifiers/stem_classifier_pcatrain.pkl"))\n        clf.check_basis(seg)\n    bleed_map = resolve_repo_bleed_map(clf)\n    print(f" done ({time.time() - t0:.1f}s)", flush=True)\n\n    data, sr = sf.read(str(other_wav), dtype="float32", always_2d=True)\n    wav = torch.from_numpy(data.T)\n    if sr != SAMPLE_RATE:\n        wav = torchaudio.functional.resample(wav, sr, SAMPLE_RATE)\n    wav = wav[:2] if wav.shape[0] >= 2 else wav.repeat(2, 1)\n\n    total_samples = wav.shape[-1]\n    chunk_samples = int(CHUNK_SEC * SAMPLE_RATE)\n    ov_samples = int(OVERLAP_SEC * SAMPLE_RATE)\n    hop_samples = chunk_samples - ov_samples\n\n    mono_full = wav.mean(0, keepdim=True)\n    if total_samples <= chunk_samples:\n        disc_seg = torch.nn.functional.pad(mono_full, (0, chunk_samples - total_samples))\n    else:\n        energies = mono_full.squeeze(0).unfold(0, chunk_samples, hop_samples).pow(2).mean(dim=1)\n        best_idx = int(torch.argmax(energies).item())\n        start_i = best_idx * hop_samples\n        disc_seg = mono_full[:, start_i:start_i + chunk_samples]\n\n    t1 = time.time()\n    print("  [MuS3D] Discovering instruments...", end="", flush=True)\n    set_seed(42)\n    with contextlib.redirect_stdout(io.StringIO()):\n        run = seg.inference(\n            disc_seg.unsqueeze(0).to(device),\n            level=protocol.LEVEL_TRACK,\n            max_steps=8,\n            steps=24,\n            churn=0.1,\n            audio=False,\n        )\n\n    raw_names = list(clf.predict(run["emb"], "track"))\n    if not raw_names or run["n"] == 0:\n        print(f" none found ({time.time() - t1:.1f}s)", flush=True)\n        (out_dir / "manifest.json").write_text(json.dumps([]))\n        return\n\n    counts = {}\n    names = []\n    base_slugs = []\n    for nm in raw_names:\n        s = slug(nm)\n        base_slugs.append(s)\n        counts[s] = counts.get(s, 0) + 1\n        names.append(s if counts[s] == 1 else f"{s}_{counts[s]}")\n\n    num_sources = len(names)\n    print(f" found {num_sources}: {\', \'.join(names)} ({time.time() - t1:.1f}s)", flush=True)\n\n    accum = np.zeros((num_sources, 2, total_samples), dtype=np.float64)\n    weights = np.zeros(total_samples, dtype=np.float64)\n\n    starts = list(range(0, max(1, total_samples - chunk_samples + 1), hop_samples))\n    if starts[-1] + chunk_samples < total_samples:\n        starts.append(max(0, total_samples - chunk_samples))\n\n    total_chunks = len(starts)\n    t2 = time.time()\n    for idx, s_idx in enumerate(starts):\n        c_start = time.time()\n        e_idx = min(total_samples, s_idx + chunk_samples)\n        seg_len = e_idx - s_idx\n        chunk = wav[:, s_idx:e_idx]\n        if seg_len < chunk_samples:\n            chunk = torch.nn.functional.pad(chunk, (0, chunk_samples - seg_len))\n\n        with contextlib.redirect_stdout(io.StringIO()):\n            audio = seg.separate(chunk.unsqueeze(0).to(device), run)\n        est = audio["est"][:, :, :seg_len].detach().float().cpu().numpy()\n\n        win = np.ones(seg_len, dtype=np.float64)\n        if idx > 0 and ov_samples > 0:\n            fi = min(ov_samples, seg_len)\n            win[:fi] *= 0.5 * (1.0 - np.cos(np.pi * np.arange(fi) / fi))\n        if idx < total_chunks - 1 and ov_samples > 0:\n            fo = min(ov_samples, seg_len)\n            win[-fo:] *= 0.5 * (1.0 + np.cos(np.pi * np.arange(fo) / fo))\n\n        accum[:, :, s_idx:e_idx] += est * win[None, None, :]\n        weights[s_idx:e_idx] += win\n\n        elapsed = time.time() - t2\n        eta = (elapsed / (idx + 1)) * (total_chunks - (idx + 1))\n        print(\n            f"\\r  [MuS3D] Separating: chunk {idx + 1}/{total_chunks} "\n            f"({time.time() - c_start:.1f}s/chunk, ETA {eta:.0f}s)   ",\n            end="",\n            flush=True,\n        )\n    print(f"\\n  [MuS3D] Separation complete in {time.time() - t2:.1f}s", flush=True)\n\n    valid = weights > 1e-8\n    accum[:, :, valid] /= weights[None, None, valid]\n\n    manifest = []\n    for i, nm in enumerate(names):\n        base_s = base_slugs[i]\n        bleed_target = bleed_map.get(base_s)\n        if bleed_target is None:\n            if any(k in base_s for k in ("vocal", "singer", "choir", "voice", "speech", "rap")):\n                bleed_target = "vocals"\n            elif any(k in base_s for k in ("drum", "kick", "snare", "cymbal", "hi_hat", "hihat", "overhead", "tom")):\n                bleed_target = "drums"\n            elif base_s.startswith("bass_") or base_s.endswith("_bass") or base_s in ("bass", "contrabass"):\n                bleed_target = "bass"\n\n        out_path = out_dir / f"{nm}.wav"\n        sf.write(str(out_path), accum[i].T, SAMPLE_RATE, format="WAV", subtype="PCM_24")\n        manifest.append({\n            "name": nm,\n            "base_label": base_s,\n            "bleed_target": bleed_target,\n            "path": str(out_path),\n        })\n\n    (out_dir / "manifest.json").write_text(json.dumps(manifest))\n\n\nif __name__ == "__main__":\n    main()\n'
 
 
 def pause_before_close(prompt='Press any key to close...'):
-    """Equivalent to bash `read -n 1 -rsp` so Sway popup windows stay open until a key is pressed."""
+    """Equivalent to bash `read -n 1 -rsp` so popup terminals stay open until a key is pressed."""
     if not sys.stdin.isatty():
         return
     try:
@@ -66,28 +131,6 @@ def pause_before_close(prompt='Press any key to close...'):
             termios.tcsetattr(fd, termios.TCSADRAIN, old)
         print()
     except Exception:
-        pass
-
-
-def configure_ssl_certs():
-    """Ensure SSL_CERT_FILE points to a valid CA bundle (fixes NixOS + uv standalone Python SSL)."""
-    if os.environ.get('SSL_CERT_FILE') and Path(os.environ['SSL_CERT_FILE']).is_file():
-        return
-    candidates = [
-        '/etc/ssl/certs/ca-bundle.crt',
-        '/etc/ssl/certs/ca-certificates.crt',
-        '/etc/pki/tls/certs/ca-bundle.crt',
-    ]
-    for c in candidates:
-        if Path(c).is_file():
-            os.environ['SSL_CERT_FILE'] = c
-            os.environ.setdefault('REQUESTS_CA_BUNDLE', c)
-            return
-    try:
-        import certifi
-        os.environ['SSL_CERT_FILE'] = certifi.where()
-        os.environ.setdefault('REQUESTS_CA_BUNDLE', certifi.where())
-    except ImportError:
         pass
 
 
@@ -105,6 +148,50 @@ def attr(obj, key, default=''):
     return str(v)
 
 
+class SphericalHRIRInterpolator:
+    """Continuous barycentric interpolation on any closed 4-pi SOFA spherical mesh."""
+
+    def __init__(self, dirs):
+        self.dirs = np.asarray(dirs, dtype=np.float64)
+        hull = ConvexHull(self.dirs)
+        if not np.all(hull.equations[:, -1] < -1e-10):
+            raise RuntimeError('SOFA directions do not enclose the origin')
+        self.faces = hull.simplices
+        tri = self.dirs[self.faces]
+        self.inv = np.linalg.inv(np.transpose(tri, (0, 2, 1)))
+        centers = tri.sum(axis=1)
+        centers /= np.linalg.norm(centers, axis=1, keepdims=True)
+        self.tree = cKDTree(centers)
+        a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
+        area = 2.0 * np.arctan2(
+            np.abs(np.einsum('ij,ij->i', a, np.cross(b, c))),
+            1.0 + np.einsum('ij,ij->i', a, b) + np.einsum('ij,ij->i', b, c) + np.einsum('ij,ij->i', c, a),
+        )
+        if not np.isclose(area.sum(), 4.0 * np.pi, rtol=1e-7):
+            raise RuntimeError('SOFA angular mesh does not cover 4pi')
+
+    def query(self, direction):
+        d = np.asarray(direction, dtype=np.float64)
+        d /= np.linalg.norm(d)
+        k = min(32, len(self.faces))
+        cands = np.atleast_1d(self.tree.query(d, k=k)[1])
+        lam = np.einsum('kij,j->ki', self.inv[cands], d)
+        score = lam.min(axis=1)
+        j = int(np.argmax(score))
+        if score[j] < -1e-9:
+            lam = np.einsum('kij,j->ki', self.inv, d)
+            score = lam.min(axis=1)
+            j = int(np.argmax(score))
+            chosen = j
+        else:
+            chosen = int(cands[j])
+        w = np.maximum(lam[j], 0.0)
+        if w.sum() <= 0:
+            raise RuntimeError('Could not locate direction in SOFA spherical mesh')
+        w /= w.sum()
+        return self.faces[chosen], w
+
+
 def load_sofa(path):
     if not path.is_file():
         raise RuntimeError(f'SOFA not found: {path}')
@@ -114,7 +201,7 @@ def load_sofa(path):
         descriptor = ' '.join([path.name] + [attr(f, k) for k in ('Title', 'Comment', 'History')]).lower()
         is_minphase = any(t in descriptor for t in ('minphase', 'minimum phase', 'minimum-phase'))
         if is_minphase:
-            print('NOTE: Minimum-phase P0135: using approximate spherical-head ITDs, not measured arrival times.')
+            print('NOTE: Minimum-phase SOFA detected: using approximate spherical-head ITDs.')
         ir = np.asarray(f['Data.IR'], dtype=np.float64)
         fs_values = np.asarray(f['Data.SamplingRate'], dtype=float).ravel()
         if not len(fs_values) or not np.allclose(fs_values, fs_values[0]):
@@ -140,50 +227,73 @@ def load_sofa(path):
         else:
             raise RuntimeError('Unrecognized SOFA source coordinate type')
         delays = np.asarray(f['Data.Delay'], dtype=float) if 'Data.Delay' in f else np.zeros((1, 2))
+        delay_units = attr(f['Data.Delay'], 'Units', 'samples').lower() if 'Data.Delay' in f else 'samples'
         if delays.shape == (2,):
             delays = delays[None, :]
         if delays.shape == (1, 2):
             delays = np.repeat(delays, len(ir), axis=0)
         if delays.shape != (len(ir), 2) or not np.isfinite(delays).all() or np.any(delays < 0):
             raise RuntimeError('Unsupported or invalid Data.Delay')
+        if 'second' in delay_units:
+            delays = delays * fs
+        elif 'sample' not in delay_units:
+            raise RuntimeError(f'Unrecognized Data.Delay units: {delay_units}')
         if not np.isfinite(ir).all() or not np.any(ir):
             raise RuntimeError('Invalid SOFA impulse responses')
+        delays = delays - delays.min()
         if is_minphase and np.allclose(delays[:, 0], delays[:, 1]) and np.allclose(delays, delays[0]):
-            print('NOTE: SOFA Data.Delay is constant; directional timing must be in Data.IR or approximated.')
-        return ir, fs, dirs, delays, is_minphase
+            print('NOTE: SOFA Data.Delay is constant; directional timing approximated.')
+        interp = SphericalHRIRInterpolator(dirs)
+        return ir, fs, interp, delays, is_minphase
 
 
-def directional_hrir(ir, dirs, delays, fs, az, el, is_minphase):
+def apply_fractional_delay(sig, delay_samples):
+    """Apply exact integer + 33-tap Kaiser-sinc fractional delay with fixed 16-sample latency."""
+    whole = int(np.floor(delay_samples))
+    frac = float(delay_samples - whole)
+    if frac > 1e-8:
+        n = np.arange(-16, 17, dtype=float)
+        kernel = np.sinc(n - frac) * np.kaiser(len(n), 8)
+        kernel /= kernel.sum()
+        h = np.convolve(sig, kernel, mode='full')
+        return np.pad(h, (whole, 0))
+    return np.pad(sig, (whole + 16, 16))
+
+
+def directional_hrir(ir, interp, delays, fs, az, el, is_minphase):
+    """
+    Compute binaural HRIR pair for (az, el) using barycentric interpolation
+    across the enclosing SOFA spherical triangle, preserving per-vertex arrival delays.
+    """
     a, e = np.deg2rad([az, el])
     d = np.array([np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), np.sin(e)])
-    idx = int(np.argmax(dirs @ d))
-    angle_error = np.rad2deg(np.arccos(np.clip(dirs[idx] @ d, -1, 1)))
-    if angle_error > 15:
-        raise RuntimeError(f'No measured direction within 15 degrees of az={az}, el={el}; nearest={angle_error:.1f}')
+    verts, weights = interp.query(d)
+
     if is_minphase:
         angle = np.deg2rad(wrap_deg(az))
         side = abs(angle)
         head_radius = 0.0875
         itd = head_radius / SPEED * (side + np.sin(side))
         lag = itd * fs
-        delays_pair = (0.0, lag) if angle >= 0 else (lag, 0.0)
-    else:
-        delays_pair = delays[idx]
+        minphase_pair = (0.0, lag) if angle >= 0 else (lag, 0.0)
 
     output = []
     for ear in range(2):
-        delay = float(delays_pair[ear])
-        whole = int(np.floor(delay))
-        frac = delay - whole
-        if frac > 1e-8:
-            n = np.arange(-16, 17, dtype=float)
-            kernel = np.sinc(n - frac) * np.kaiser(len(n), 8)
-            kernel /= kernel.sum()
-            h = np.convolve(ir[idx, ear], kernel, mode='full')
-            h = np.pad(h, (whole, 0))
-        else:
-            h = np.pad(ir[idx, ear], (whole + 16, 16))
-        output.append(h)
+        ear_ir = None
+        for v_idx, w in zip(verts, weights):
+            if w <= 1e-9:
+                continue
+            delay = float(minphase_pair[ear]) if is_minphase else float(delays[v_idx, ear])
+            h_v = apply_fractional_delay(ir[v_idx, ear], delay) * float(w)
+            if ear_ir is None:
+                ear_ir = h_v
+            else:
+                if len(h_v) > len(ear_ir):
+                    ear_ir = np.pad(ear_ir, (0, len(h_v) - len(ear_ir)))
+                elif len(h_v) < len(ear_ir):
+                    h_v = np.pad(h_v, (0, len(ear_ir) - len(h_v)))
+                ear_ir += h_v
+        output.append(ear_ir)
     return output
 
 
@@ -195,6 +305,20 @@ def has_audio(stereo_signal, threshold_db=SILENCE_DBFS):
         return False
     db = 20.0 * np.log10(rms)
     return db > threshold_db
+
+
+def align_and_add_bleed(core_stereo, bleed_stereo):
+    """
+    Sample-align and sum a MuS3D bleed stem back into its parent Demucs stem
+    so all audio energy is reunited in the same 3D spatial zone without phase mismatch.
+    """
+    n_core = len(core_stereo)
+    n_bleed = len(bleed_stereo)
+    if n_bleed < n_core:
+        bleed_stereo = np.pad(bleed_stereo, ((0, n_core - n_bleed), (0, 0)))
+    elif n_bleed > n_core:
+        bleed_stereo = bleed_stereo[:n_core]
+    return core_stereo + bleed_stereo
 
 
 def build_dynamic_stage(active_core_names, discovered_names):
@@ -276,6 +400,7 @@ def run_mus3d_full_track(other_wav, mus3d_out_dir):
     worker_path.write_text(MUS3D_WORKER_CODE, encoding='utf-8')
 
     env = os.environ.copy()
+    env['PYTHONWARNINGS'] = 'ignore::UserWarning,ignore::FutureWarning,ignore::SyntaxWarning'
     if 'SSL_CERT_FILE' in os.environ:
         env['SSL_CERT_FILE'] = os.environ['SSL_CERT_FILE']
         env['REQUESTS_CA_BUNDLE'] = os.environ['SSL_CERT_FILE']
@@ -294,9 +419,8 @@ def run_mus3d_full_track(other_wav, mus3d_out_dir):
 
     manifest_file = mus3d_out_dir / 'manifest.json'
     if not manifest_file.is_file():
-        return {}
-    entries = json.loads(manifest_file.read_text(encoding='utf-8'))
-    return {item['name']: Path(item['path']) for item in entries}
+        return []
+    return json.loads(manifest_file.read_text(encoding='utf-8'))
 
 
 def load_and_resample_stereo(wav_path, target_fs):
@@ -316,10 +440,10 @@ def load_and_resample_stereo(wav_path, target_fs):
 
 
 def convert_one(source, playlist, sofa, output_dir, keep_stems):
-    ir, fs, dirs, delays, is_minphase = sofa
+    ir, fs, interp, delays, is_minphase = sofa
     key = hashlib.sha256(str(source.resolve()).encode()).hexdigest()[:12]
     stem_name = re.sub(r'[^A-Za-z0-9_.-]+', '_', source.stem)[:70] + '_' + key
-    demucs_dir = DEMUCS_ROOT / 'htdemucs' / stem_name
+    demucs_dir = DEMUCS_ROOT / DEMUCS_MODEL / stem_name
     mus3d_dir = DEMUCS_ROOT / 'mus3d' / stem_name
 
     target = output_dir / (source.stem + '.m4a')
@@ -335,7 +459,7 @@ def convert_one(source, playlist, sofa, output_dir, keep_stems):
         core_files = ['vocals.wav', 'drums.wav', 'bass.wav', 'other.wav']
         if not all((demucs_dir / f).exists() for f in core_files):
             print(f'Demucs (4-stem): {source.name}', flush=True)
-            subprocess.run(['demucs', '-n', 'htdemucs', '-o', str(DEMUCS_ROOT), str(wav)], check=True)
+            subprocess.run(['demucs', '-n', DEMUCS_MODEL, '-o', str(DEMUCS_ROOT), str(wav)], check=True)
 
         stems = {}
         active_core = []
@@ -351,17 +475,33 @@ def convert_one(source, playlist, sofa, output_dir, keep_stems):
         discovered_names = []
         if has_audio(other_stereo):
             print(f'MuS3D (full-track discovery & separation): {source.name}', flush=True)
-            stitched_map = run_mus3d_full_track(demucs_dir / 'other.wav', mus3d_dir)
-            for label, p in stitched_map.items():
+            entries = run_mus3d_full_track(demucs_dir / 'other.wav', mus3d_dir)
+            merged_summary = []
+            for item in entries:
+                label = item['name']
+                bleed_target = item.get('bleed_target')
+                p = Path(item['path'])
                 d_stereo = load_and_resample_stereo(p, fs)
-                if has_audio(d_stereo):
+                if not has_audio(d_stereo):
+                    print(f'  [Skip silent MuS3D stem]: {label}')
+                    continue
+
+                if bleed_target is not None:
+                    if bleed_target in stems:
+                        stems[bleed_target] = align_and_add_bleed(stems[bleed_target], d_stereo)
+                    else:
+                        stems[bleed_target] = d_stereo
+                        active_core.append(bleed_target)
+                    merged_summary.append(f'{label} -> {bleed_target}')
+                else:
                     unique_key = f'other_{label}'
                     stems[unique_key] = d_stereo
                     discovered_names.append(unique_key)
-                else:
-                    print(f'  [Skip silent MuS3D stem]: {label}')
 
-            if not discovered_names:
+            if merged_summary:
+                print('  [Merged bleed into core zones]:', ', '.join(merged_summary))
+
+            if not discovered_names and not merged_summary:
                 stems['other_fallback'] = other_stereo
                 discovered_names.append('other_fallback')
         else:
@@ -395,7 +535,7 @@ def convert_one(source, playlist, sofa, output_dir, keep_stems):
             ]
 
             for ch_sig, sub_az, sub_el, sub_dist in sub_sources:
-                hpair = directional_hrir(ir, dirs, delays, fs, sub_az, sub_el, is_minphase)
+                hpair = directional_hrir(ir, interp, delays, fs, sub_az, sub_el, is_minphase)
                 extra = int(round((sub_dist - min_distance) / SPEED * fs))
                 gain = (min_distance / sub_dist) * 0.70710678
                 for ear in range(2):
@@ -440,7 +580,7 @@ def select_folder():
         key=lambda p: p.name.lower(),
     )
     if not folders:
-        raise RuntimeError('No source playlist folders in ~/Music')
+        raise RuntimeError(f'No source playlist folders in {MUSIC}')
     while True:
         print('\nBinaural Playlist Conversion\n\n[E] Exit')
         for i, p in enumerate(folders, 1):
@@ -493,10 +633,9 @@ def write_playlist(folder):
 
 
 def main():
-    configure_ssl_certs()
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--sofa', type=Path, default=Path(os.environ.get('P0135_TIMED_SOFA', str(DEFAULT_SOFA))),
-                    help='P0135 SOFA; defaults to P0135_FreeFieldComp_96kHz.sofa (or set P0135_TIMED_SOFA)')
+                    help='SOFA file path (defaults to P0135_FreeFieldComp_96kHz.sofa or P0135_TIMED_SOFA)')
     ap.add_argument('--delete-stems', action='store_true', help='Remove Demucs and MuS3D stems after successful render')
     args = ap.parse_args()
     for cmd in ('demucs', 'ffmpeg', 'uv'):
