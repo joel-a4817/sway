@@ -1,4 +1,4 @@
-#!/usr/bin/env -S uv run --project ~/Mus3D python
+#!/usr/bin/env python3
 """Portable Binaural Playlist Conversion using Demucs + MuS3D (psychoacoustically tuned 360° 3D stereo zones, repo-driven taxonomy, continuous spherical HRIR interpolation, timed P0135 SOFA) and ALAC output."""
 
 import argparse
@@ -89,6 +89,66 @@ def configure_environment():
 
 configure_environment()
 
+
+def find_mus3d_dir() -> Path:
+    """Dynamically locate the MuS3D repository on any machine."""
+    env_dir = os.environ.get('MUS3D_DIR')
+    if env_dir:
+        p = Path(env_dir).expanduser()
+        if p.is_dir():
+            return p
+    home = Path.home()
+    candidates = [
+        home / 'Mus3D',
+        home / 'mus3d',
+        home / 'src/Mus3D',
+        home / 'repos/Mus3D',
+        home / 'projects/Mus3D',
+        Path.cwd() / 'Mus3D',
+        Path.cwd(),
+    ]
+    for c in candidates:
+        if (c / 'src/inference.py').is_file() or (c / 'pyproject.toml').is_file():
+            return c
+    return home / 'Mus3D'
+
+
+def ensure_runtime_python():
+    """
+    If invoked with a bare system Python lacking h5py/numpy/scipy/soundfile,
+    transparently re-exec using an environment that has them (Mus3D venv or demucs uv tool).
+    """
+    try:
+        import h5py  # noqa: F401
+        import numpy  # noqa: F401
+        import scipy  # noqa: F401
+        import soundfile  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    if os.environ.get('_BINAURAL_REEXEC') == '1':
+        raise RuntimeError('Required Python packages (h5py, numpy, scipy, soundfile) not found in any environment.')
+
+    mus3d_dir = find_mus3d_dir()
+    py_candidates = [
+        mus3d_dir / '.venv/bin/python',
+        Path.home() / '.local/share/uv/tools/demucs/bin/python',
+    ]
+    env = os.environ.copy()
+    env['_BINAURAL_REEXEC'] = '1'
+    for py in py_candidates:
+        if py.is_file():
+            os.execve(str(py), [str(py), *sys.argv], env)
+
+    if shutil.which('uv') and mus3d_dir.is_dir():
+        os.execvpe('uv', ['uv', 'run', '--no-sync', '--project', str(mus3d_dir), 'python', *sys.argv], env)
+
+    raise RuntimeError('Could not locate a Python environment with h5py, numpy, scipy, and soundfile.')
+
+
+ensure_runtime_python()
+
 import h5py
 import numpy as np
 import soundfile as sf
@@ -97,7 +157,7 @@ from scipy.spatial import ConvexHull, cKDTree
 
 MUSIC = Path(os.environ.get('BINAURAL_MUSIC_DIR', str(Path.home() / 'Music'))).expanduser()
 DEMUCS_ROOT = Path(os.environ.get('BINAURAL_STEMS_DIR', str(Path.home() / 'separated'))).expanduser()
-MUS3D_DIR = Path(os.environ.get('MUS3D_DIR', str(Path.home() / 'Mus3D'))).expanduser()
+MUS3D_DIR = find_mus3d_dir()
 DEMUCS_MODEL = os.environ.get('DEMUCS_MODEL', 'htdemucs')
 EXTS = {'.m4a', '.aac', '.mp3', '.flac', '.wav', '.ogg', '.opus'}
 
@@ -415,6 +475,8 @@ def encode_alac_with_metadata(raw_wav, original_source, temp_m4a, target_fs):
 
 
 def run_mus3d_full_track(other_wav, mus3d_out_dir):
+    if not MUS3D_DIR.is_dir():
+        raise RuntimeError(f'MuS3D repository not found at {MUS3D_DIR} (set MUS3D_DIR if located elsewhere)')
     mus3d_out_dir.mkdir(parents=True, exist_ok=True)
     worker_path = MUS3D_DIR / '.binaural_mus3d_worker.py'
     worker_path.write_text(MUS3D_WORKER_CODE, encoding='utf-8')
