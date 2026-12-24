@@ -58,6 +58,11 @@ HPCFS = (
         'label': 'Whizzer BS1',
         'type': 'in-ear',
     },
+    {
+        'file': 'Whizzer BS1 - IEC60318-4 clone - sine sweep adjusted - HpCF - Raw.wav',
+        'label': 'Whizzer BS1 Adjusted',
+        'type': 'in-ear',
+    },
 )
 SAMPLE_RATE=96000
 ANALYSIS_LOW_HZ=20.0
@@ -460,7 +465,7 @@ def devices_text(playback_device,chunksize=1024):
     # The LADSPA limiter must receive floating-point samples. Sending S32_LE
     # converts/clips the filtered signal before the limiter can act, which can
     # turn over-level convolution output into full-scale screeching.
-    playback_format='FLOAT_LE' if playback_device==CAMILLA_LIMITED_PLAYBACK_DEVICE else 'S32_LE'
+    playback_format='F32_LE' if playback_device==CAMILLA_LIMITED_PLAYBACK_DEVICE else 'S32_LE'
     return f'''devices:
   samplerate: {SAMPLE_RATE}
   chunksize: {int(chunksize)}
@@ -828,7 +833,7 @@ def rebuild_all_filters():
         for number,(path,text) in enumerate(candidates):
             candidate=Path(validation_name)/f'{number:04d}-{path.name}';candidate.write_text(text,encoding='utf-8')
             check=subprocess.run([str(camilladsp),'--check',str(candidate)],text=True,capture_output=True)
-            if check.returncode:raise SystemExit(f'Invalid generated profile {path.name}: '+(check.stderr.strip() or check.stdout.strip()))
+            if check.returncode:raise SystemExit(f'Invalid generated profile {path.name}: '+(check.stdout.strip() + '\n' + check.stderr.strip()).strip())
     # Fully render and verify S5 before mutating either output tree. This catches
     # YAML/DSP errors while both existing trees are untouched.
     exports=combined_wav_candidates(candidates)
