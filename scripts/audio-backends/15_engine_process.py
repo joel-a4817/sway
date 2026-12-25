@@ -128,8 +128,47 @@ def active():
     if STOPPED.exists() and not alive(rpid(CAMPID),'camilladsp'):return ''
     try:return ACTIVE.read_text().strip()
     except OSError:return ''
+import sys
+
+ADAPTIVE_PROCESS = None
+ADAPTIVE_PID = STATE/'adaptive-spatial-sources.pid'
+ADAPTIVE_SCRIPT = SCRIPTS/'audio-backends/p0135-adaptive-spatial-sources-live.py'
+
+
+def stop_adaptive_spatial():
+    """Terminate only the processor process group that this backend owns."""
+    global ADAPTIVE_PROCESS
+    proc=ADAPTIVE_PROCESS
+    tracked=rpid(ADAPTIVE_PID)
+    pids=[]
+    if proc is not None and proc.poll() is None:pids.append(proc.pid)
+    if tracked and tracked not in pids:
+        try:
+            args=Path(f'/proc/{tracked}/cmdline').read_bytes()
+            if b'p0135-adaptive-spatial-sources-live.py' in args:pids.append(tracked)
+        except OSError:pass
+    for pid in pids:
+        try:os.killpg(pid,signal.SIGTERM)
+        except (ProcessLookupError,PermissionError):pass
+    if proc is not None:
+        try:proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            try:os.killpg(proc.pid,signal.SIGKILL)
+            except ProcessLookupError:pass
+            proc.wait(timeout=1)
+    if tracked and tracked!=getattr(proc,'pid',None):
+        deadline=time.monotonic()+1.5
+        while alive(tracked) and time.monotonic()<deadline:time.sleep(.03)
+        if alive(tracked):
+            try:os.killpg(tracked,signal.SIGKILL)
+            except (ProcessLookupError,PermissionError):pass
+    ADAPTIVE_PROCESS=None
+    ADAPTIVE_PID.unlink(missing_ok=True)
+
+
 def stop_camilla(include_stale=False):
     global CAMILLA_PROCESS
+    stop_adaptive_spatial()
     process=CAMILLA_PROCESS
     tracked=rpid(CAMPID)
     if process is not None and process.poll() is None:
@@ -241,21 +280,47 @@ def start_camilla(p):
         marker='\n===== start '+time.strftime('%Y-%m-%d %H:%M:%S')+' profile='+target.name+' attempt='+str(attempt+1)+' =====\n'
         with logpath.open('ab',buffering=0) as log:
             log.write(marker.encode())
-            process=subprocess.Popen(
-                [str(CAMILLA),f'--port={CAM_WS_PORT}','--gain=0.0',str(target)],stdin=subprocess.DEVNULL,
-                stdout=log,stderr=subprocess.STDOUT,start_new_session=True,
-            )
+            adaptive=(target.stem=='adaptive-spatial-sources')
+            capture_input=subprocess.DEVNULL
+            if adaptive:
+                if not ADAPTIVE_SCRIPT.is_file():
+                    raise RuntimeError(f'Missing adaptive processor: {ADAPTIVE_SCRIPT}')
+                # Only this selected profile owns the loopback capture.
+                global ADAPTIVE_PROCESS
+                ADAPTIVE_PROCESS=subprocess.Popen(
+                    ['/run/current-system/sw/bin/python3',str(ADAPTIVE_SCRIPT)],env={**os.environ,'SPATIAL_PROFILE':str(target)},stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,stderr=log,start_new_session=True)
+                ADAPTIVE_PID.write_text(str(ADAPTIVE_PROCESS.pid)+'\n')
+                capture_input=ADAPTIVE_PROCESS.stdout
+            try:
+                process=subprocess.Popen(
+                    [str(CAMILLA),f'--port={CAM_WS_PORT}','--gain=0.0',str(target)],
+                    stdin=capture_input,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+            except BaseException:
+                stop_adaptive_spatial()
+                raise
+            finally:
+                if adaptive and capture_input is not None:
+                    capture_input.close()
         CAMILLA_PROCESS=process;CAMPID.write_text(str(process.pid)+'\n')
         deadline=time.monotonic()+2.0
         while time.monotonic()<deadline:
             code=process.poll()
             if code is not None:break
             time.sleep(.05)
-        if process.poll() is None:
+        if process.poll() is None and (not adaptive or (ADAPTIVE_PROCESS is not None and ADAPTIVE_PROCESS.poll() is None)):
             ACTIVE.write_text(profile_id(target)+'\n')
             return process.pid
         code=process.returncode
+        if process.poll() is None:
+            try:os.killpg(process.pid,signal.SIGTERM)
+            except ProcessLookupError:pass
+            try:process.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                try:os.killpg(process.pid,signal.SIGKILL)
+                except ProcessLookupError:pass
         CAMILLA_PROCESS=None;CAMPID.unlink(missing_ok=True)
+        stop_adaptive_spatial()
         content=log_tail(logpath)
         tail=content[content.rfind('===== start '):][-4000:].strip()
         if attempt<2 and any(message in tail for message in transient):
@@ -404,14 +469,40 @@ def switch_profile(name):
             ACTIVE.write_text(profile_id(target)+'\n')
             return {'profile':profile_id(target),'pid':started,'mode':mode_state()}
         if not alive(pid,'camilladsp'):
-            # Selecting a filter while stopped must not start or reroute audio.
+            if STOPPED.exists():
+                # Explicitly stopped audio must remain stopped. Save selection only.
+                ACTIVE.write_text(profile_id(target)+'\n')
+                invalidate_cache('profiles')
+                return {'profile':profile_id(target),'pid':None}
+            # A crashed/stale engine is not an intentional stop. Restore the
+            # selected profile and its normal output routing instead of
+            # silently showing a selected filter with no audio process.
+            stop_local_monitor()
+            started=start_camilla(target)
+            if MODES[audio_mode()][1]=='system':restore_dsp_desktop_sink()
+            if MODES[audio_mode()][2]:restore_selected_local_output()
+            reconcile_sonobus_after_engine_transition()
             ACTIVE.write_text(profile_id(target)+'\n')
             invalidate_cache('profiles')
-            return {'profile':profile_id(target),'pid':None}
+            return {'profile':profile_id(target),'pid':started,'mode':mode_state()}
         old_path=camilla_command('GetConfigFilePath')
         if not isinstance(old_path,str) or not old_path:
             raise RuntimeError('CamillaDSP did not report its active config path')
         if Path(old_path).resolve()!=target.resolve():
+            # Concert Field uses a live Python -> CamillaDSP Stdin pipeline;
+            # other profiles capture ALSA directly. A CamillaDSP Reload
+            # cannot create/destroy that external producer or change stdin.
+            # Restart the owned engine for transitions in either direction.
+            if Path(old_path).stem=='adaptive-spatial-sources' or target.stem=='adaptive-spatial-sources':
+                stop_local_monitor()
+                stop_camilla(include_stale=True)
+                started=start_camilla(target)
+                if MODES[audio_mode()][1]=='system':restore_dsp_desktop_sink()
+                if MODES[audio_mode()][2]:restore_selected_local_output()
+                reconcile_sonobus_after_engine_transition()
+                ACTIVE.write_text(profile_id(target)+'\n')
+                invalidate_cache('profiles')
+                return {'profile':profile_id(target),'pid':started,'mode':mode_state()}
             camilla_command({'SetConfigFilePath':str(target)})
             try:
                 camilla_command('Reload')

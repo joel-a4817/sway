@@ -30,6 +30,7 @@ COMPENSATION_WAV=AUDIO_ROOT/'other/Sennheiser HD650 - B&K 5128 to SONICOM P0135 
 SOFA_AVERAGE_WAV=AUDIO_ROOT/'other/P0135_96k_360_adaptive_finite_preview.wav'
 SOFA_RENDER_REPORT=AUDIO_ROOT/'other/P0135_96k_360_adaptive_report.json'
 PRODUCTION_ROOM_MATRIX=AUDIO_ROOT/'other/P0135_96k_Ideal_Stereo_Production_Room_Matrix_Home_4ch_LL_LR_RL_RR.wav'
+SPATIAL_ENSEMBLE_MATRIX=AUDIO_ROOT/'other/P0135_96k_Spatial_Ensemble_Matrix_4ch_LL_LR_RL_RR.wav'
 MEASUREMENTS_DIR=AUDIO_ROOT/'measurements'
 COMBINED_FILTER_ROOT=HOME/'Downloads-S5/filters'
 HPCFS = (
@@ -64,6 +65,10 @@ HPCFS = (
         'type': 'in-ear',
     },
 )
+def _trapezoid(y,x,axis=-1):
+    # NumPy 1.x provides trapz; NumPy 2.x provides trapezoid.
+    return (np.trapezoid if hasattr(np,'trapezoid') else np.trapz)(y,x,axis=axis)
+
 SAMPLE_RATE=96000
 ANALYSIS_LOW_HZ=20.0
 ANALYSIS_HIGH_HZ=20000.0
@@ -107,7 +112,7 @@ def fir_frequency_range(path):
     path=Path(path).resolve();sidecar=range_sidecar(path)
     if sidecar.is_file():
         node=json.loads(sidecar.read_text(encoding='utf-8'));low=float(node['lowHz']);high=float(node['highHz'])
-    elif path in (SOFA_AVERAGE_WAV.resolve(),PRODUCTION_ROOM_MATRIX.resolve()) or '.assets' in path.parts:
+    elif path in (SOFA_AVERAGE_WAV.resolve(),PRODUCTION_ROOM_MATRIX.resolve(),SPATIAL_ENSEMBLE_MATRIX.resolve()) or '.assets' in path.parts:
         low,high=20.0,20000.0
     elif path.parent==HPCF_ANECHOIC.resolve():
         base=path.stem.removesuffix(' - HpCF - Raw')
@@ -218,7 +223,7 @@ def profile_transfer_matrix(profile_text):
     used=np.flatnonzero(np.any(transfer!=0.0,axis=(0,1)))
     return transfer[:,:,:used[-1]+1] if len(used) else transfer[:,:,:1]
 JAMESDSP_EXPORT_STEMS = frozenset((
-    "stereo", "360-stereo", "production-room",
+    "stereo", "360-stereo", "production-room", "spatial-ensemble",
 ))
 
 def _jamesdsp_export_kind(relative_yaml):
@@ -263,7 +268,7 @@ def logarithmic_signed_db_area(matrix,low,high):
         raise RuntimeError('Active matrix channel has zero or invalid response within integration band')
     x=np.log(selected)
     db=20*np.log10(magnitude)
-    integral=np.trapezoid(db,x,axis=1) if hasattr(np,'trapezoid') else np.trapz(db,x,axis=1)
+    integral=_trapezoid(db,x,axis=1)
     channel_mean_db=integral/(x[-1]-x[0])
     mean_db=float(np.mean(channel_mean_db))
     if not math.isfinite(mean_db):
@@ -298,7 +303,7 @@ def camilla_profile_graph_bytes(profile_text,title):
         if not np.isfinite(selected).all() or np.any(selected<=0):raise RuntimeError('Graph response has zero or invalid magnitude')
         curves.append(np.mean(20.0*np.log10(selected),axis=0))
     x=np.log(frequency)
-    areas=[float((np.trapezoid(curve,x) if hasattr(np,'trapezoid') else np.trapz(curve,x))/(x[-1]-x[0])) for curve in curves]
+    areas=[float(_trapezoid(curve,x)/(x[-1]-x[0])) for curve in curves]
     if abs(float(np.mean(areas)))>2e-7:raise RuntimeError(f'Graph area is not centered at 0 dB: L={areas[0]}, R={areas[1]}')
     fig,ax=plt.subplots(figsize=(11,6))
     ax.semilogx(frequency,curves[0],label='Left');ax.semilogx(frequency,curves[1],label='Right')
@@ -310,7 +315,8 @@ def camilla_profile_graph_bytes(profile_text,title):
 
 def write_camilla_profile_graph(path,profile_text):
     """Write PROFILE.png beside CamillaDSP PROFILE.yml, never under Downloads-S5."""
-    path=Path(path);png=path.with_suffix('.png');data=camilla_profile_graph_bytes(profile_text,path.stem)
+    path=Path(path);png=path.with_suffix('.png')
+    data=camilla_profile_graph_bytes(profile_text,path.stem)
     temporary=png.with_name('.'+png.name+'.new');temporary.write_bytes(data)
     try:temporary.replace(png)
     finally:temporary.unlink(missing_ok=True)
@@ -413,6 +419,13 @@ def sync_s5_with_camilla_profiles(overrides=None):
     return {'root':str(root),'count':len(exports),'profiles':[p.as_posix() for p in sorted(exports)]}
 
 
+
+# Device-specific LiveProg scripts use the same HpCF source as the corresponding
+# device profile. Inversion affects energy measurement ONLY, not output audio.
+# Each device gets measured P0135 directional convolution plus its own HpCF-aware
+# energy analysis. 48 kHz only; the long hall tail is deliberately truncated.
+from scipy.signal import resample_poly
+
 def commit_combined_wavs(exports):
     root=COMBINED_FILTER_ROOT.resolve();root.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.combined-wavs-',dir=root.parent) as transaction:
@@ -496,7 +509,7 @@ PROFILE_LAYOUTS = {
     '360-stereo': {'label':'360 Stereo', 'spatial':True, 'room':None},
     'production-room': {'label':'Production Room', 'spatial':False, 'room':True},
 }
-def room_matrix_text(path):
+def room_matrix_text(path, prefix="production_room"):
     """Render a four-channel LL,LR,RL,RR WAV as a true 2x2 stereo matrix."""
     path=Path(path).resolve()
     data=read_fir(path,4)
@@ -520,6 +533,10 @@ def room_matrix_text(path):
     pipeline='  - {type: Mixer, name: production_room_spread}\n'
     for channel,name in enumerate(order):pipeline+=f'  - type: Filter\n    channels: [{channel}]\n    names: [production_room_{name}]\n'
     pipeline+='  - {type: Mixer, name: production_room_merge}\n'
+    if prefix != "production_room":
+        mixers=mixers.replace("production_room",prefix)
+        filters=filters.replace("production_room",prefix)
+        pipeline=pipeline.replace("production_room",prefix)
     return mixers,filters,pipeline
 def chain_gain_for_layout(chain_paths,layout):
     """Peak of the actual routed L/R FIR chain over 20-20000 Hz."""
@@ -571,7 +588,7 @@ def make_profile(item,layout_key,hpcf_path,chain_paths,peak_gain_db,valid_low,va
     mixers=[]
     room_filters='';room_pipeline=''
     if layout['room']:
-        room_mixers,room_filters,room_pipeline=room_matrix_text(PRODUCTION_ROOM_MATRIX)
+        room_mixers,room_filters,room_pipeline=room_matrix_text(layout.get('matrix',PRODUCTION_ROOM_MATRIX), 'spatial_ensemble' if layout_key=='spatial-ensemble' else 'production_room')
         if room_mixers:
             mixers.append(room_mixers)
     if mixers:text+='mixers:\n'+''.join(mixers)
@@ -610,6 +627,17 @@ def validate_production_room_matrix():
     print(f'Production-room matrix: {info.frames} samples ({info.frames/info.samplerate:.3f} s), 4-channel LL,LR,RL,RR at {info.samplerate} Hz',flush=True)
     return path
 
+def validate_spatial_ensemble_matrix():
+    path=SPATIAL_ENSEMBLE_MATRIX
+    if not path.is_file():
+        raise RuntimeError(f'Missing Spatial Ensemble matrix: {path}. Run build-p0135-spatial-ensemble-matrix.py first.')
+    info=sf.info(path)
+    if info.samplerate!=SAMPLE_RATE or info.channels!=4 or info.frames<2:
+        raise RuntimeError(f'{path}: expected nonempty 96 kHz four-channel LL,LR,RL,RR WAV')
+    read_fir(path,4)
+    print(f'Spatial Ensemble matrix: {info.frames} samples, 4-channel LL,LR,RL,RR at {info.samplerate} Hz',flush=True)
+    return path
+
 def runtime_profile_variants(path,text):
     # Runtime chunksize and peak-limiter selection now edits the selected YAML
     # in place through Media Control. Keep one file per logical filter.
@@ -617,6 +645,19 @@ def runtime_profile_variants(path,text):
 
 def expand_runtime_profiles(candidates):
     return [variant for path,text in candidates for variant in runtime_profile_variants(path,text)]
+
+def adaptive_spatial_sources_profile(stereo_path, stereo_text):
+    """Live P0135 spatial rendering occurs before this two-channel HpCF chain.
+
+    The static graph is the headphone correction only, not a representation
+    of the adaptive spatial sources. No three-direction hall FIRs are used.
+    """
+    config=yaml.safe_load(stereo_text)
+    config['title']='Adaptive Spatial Sources (live P0135)'
+    config['description']='Live P0135 binaural stream followed by headphone correction'
+    config['devices']['capture']={'type':'Stdin','channels':2,'format':'F32_LE'}
+    config['devices']['chunksize']=2048
+    return stereo_path.with_name('adaptive-spatial-sources.yml'), stereo_text.split('---',1)[0]+'---\n'+yaml.safe_dump(config,sort_keys=False)
 
 def build_profile_candidates(spatial_wav=None):
     generated=[(CAMILLA_ROOT/'00-filterless.yml',filterless_text())]
@@ -672,6 +713,7 @@ def build_profile_candidates(spatial_wav=None):
             generated.append((profile_path,profile_text))
     generated=[(path,center_camilla_profile(path,text)) if path.name!='00-filterless.yml' else (path,text)
                for path,text in generated]
+    generated.extend(adaptive_spatial_sources_profile(path,text) for path,text in list(generated) if path.stem=='stereo')
     standard_profiles={path.parent.resolve():text for path,text in generated if path.stem=='stereo'}
     rebuilt_custom=[]
     for item,_source in devices:
@@ -824,7 +866,7 @@ def rebuild_all_filters():
     # One spatial source, identical for CamillaDSP and JamesDSP exports.
     validate_current_spatial_fir()
     validate_production_room_matrix()
-    print('CamillaDSP and S5 use the same v66 spatial WAV; no proxy or fallback.',flush=True)
+    print('Adaptive Hall uses independently generated P0135 FIRs.',flush=True)
     candidates,devices=build_profile_candidates(spatial_wav=SOFA_AVERAGE_WAV)
     if not Path('/etc/camilladsp-peak-limiter-v11').is_file():raise SystemExit('Generated profiles require the installed NixOS peak-limiter-v11 module.')
     camilladsp=Path('/run/current-system/sw/bin/camilladsp')
