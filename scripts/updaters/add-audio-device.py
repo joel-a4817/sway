@@ -460,7 +460,7 @@ def devices_text(playback_device,chunksize=1024):
     # The LADSPA limiter must receive floating-point samples. Sending S32_LE
     # converts/clips the filtered signal before the limiter can act, which can
     # turn over-level convolution output into full-scale screeching.
-    playback_format='FLOAT_LE' if playback_device==CAMILLA_LIMITED_PLAYBACK_DEVICE else 'S32_LE'
+    playback_format='F32_LE' if playback_device==CAMILLA_LIMITED_PLAYBACK_DEVICE else 'S32_LE'
     return f'''devices:
   samplerate: {SAMPLE_RATE}
   chunksize: {int(chunksize)}
@@ -828,7 +828,9 @@ def rebuild_all_filters():
         for number,(path,text) in enumerate(candidates):
             candidate=Path(validation_name)/f'{number:04d}-{path.name}';candidate.write_text(text,encoding='utf-8')
             check=subprocess.run([str(camilladsp),'--check',str(candidate)],text=True,capture_output=True)
-            if check.returncode:raise SystemExit(f'Invalid generated profile {path.name}: '+(check.stderr.strip() or check.stdout.strip()))
+            if check.returncode:
+                details='\n'.join(part for part in (check.stderr.strip(),check.stdout.strip()) if part)
+                raise RuntimeError(f'Invalid generated profile {path.name} (CamillaDSP exit {check.returncode}): '+(details or 'no diagnostic output'))
     # Fully render and verify S5 before mutating either output tree. This catches
     # YAML/DSP errors while both existing trees are untouched.
     exports=combined_wav_candidates(candidates)
