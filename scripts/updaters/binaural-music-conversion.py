@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Portable Binaural Playlist Conversion using Demucs + MuS3D (psychoacoustically tuned 360° 3D stereo zones, repo-driven taxonomy, continuous spherical HRIR interpolation, timed P0135 SOFA) and ALAC output."""
+"""Hybrid original-stereo-front binaural playlist conversion using Demucs + MuS3D (STFT spectral-projected residual reconstruction, studio band 3D stage, continuous spherical HRIR interpolation, timed P0135 SOFA) and ALAC output."""
 
 import argparse
 import getpass
@@ -17,13 +17,60 @@ import warnings
 from math import gcd
 from pathlib import Path
 
+def enforce_resource_scope():
+    """Fail closed unless the whole conversion tree is inside a bounded cgroup."""
+    if os.environ.get('_BINAURAL_RESOURCE_SCOPE') == '1':
+        # A marker alone is not proof: require an actual cgroup v2 memory limit.
+        try:
+            cgroup = Path('/proc/self/cgroup').read_text().splitlines()
+            relative = next(line.split(':', 2)[2] for line in cgroup if line.startswith('0::'))
+            limit_file = Path('/sys/fs/cgroup') / relative.lstrip('/') / 'memory.max'
+            if limit_file.read_text().strip().isdigit():
+                return
+        except (OSError, StopIteration):
+            pass
+        raise RuntimeError('Resource scope marker present but memory cgroup limit is not active')
+    runner = shutil.which('systemd-run')
+    if not runner:
+        raise RuntimeError('systemd-run is required for safe resource limits on NixOS')
+    try:
+        mem_kib = int(next(line.split()[1] for line in Path('/proc/meminfo').read_text().splitlines()
+                           if line.startswith('MemTotal:')))
+    except (OSError, ValueError, StopIteration) as exc:
+        raise RuntimeError('Cannot determine system RAM for safe limit') from exc
+    # Leave at least 35% RAM for the desktop and other processes.
+    memory_bytes = int(mem_kib * 1024 * 0.65)
+    if memory_bytes < 3 * 1024**3:
+        raise RuntimeError('Less than 3 GiB available under the 65% RAM safety budget')
+    logical = os.cpu_count() or 2
+    threads = max(1, logical // 2)
+    cpu_quota = threads * 100
+    env = os.environ.copy()
+    env['_BINAURAL_RESOURCE_SCOPE'] = '1'
+    for name in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
+                 'NUMEXPR_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS'):
+        env[name] = str(threads)
+    env['TORCH_NUM_THREADS'] = str(threads)
+    print(f'Resource safety: CPU <= {threads} logical cores ({cpu_quota}% quota), '
+          f'RAM <= {memory_bytes / 1024**3:.1f} GiB (65% of physical RAM).', flush=True)
+    cmd = [runner, '--user', '--scope', '--quiet', '--collect',
+           '-p', f'CPUQuota={cpu_quota}%',
+           '-p', f'MemoryHigh={int(memory_bytes * 0.85)}',
+           '-p', f'MemoryMax={memory_bytes}',
+           '-p', 'MemorySwapMax=0',
+           '-p', 'TasksMax=256',
+           sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]
+    os.execvpe(runner, cmd, env)
+
+
+enforce_resource_scope()
+
 warnings.filterwarnings('ignore', category=UserWarning)
 warnings.filterwarnings('ignore', category=FutureWarning)
 warnings.filterwarnings('ignore', category=SyntaxWarning)
 
 
 def detect_physical_cores() -> int:
-    """Dynamically detect physical CPU cores across Linux/macOS/Windows without hardcoding."""
     try:
         core_ids = set()
         for cpu_dir in Path('/sys/devices/system/cpu').glob('cpu[0-9]*'):
@@ -47,7 +94,6 @@ def detect_physical_cores() -> int:
 
 
 def configure_environment():
-    """Dynamically configure user/Nix paths, physical CPU thread count, and SSL CA certificates."""
     user = os.environ.get('USER') or getpass.getuser()
     extra_paths = [
         str(Path.home() / '.local/bin'),
@@ -61,7 +107,7 @@ def configure_environment():
     existing = os.environ.get('PATH', '').split(':')
     os.environ['PATH'] = ':'.join(dict.fromkeys(p for p in extra_paths + existing if p and Path(p).is_dir()))
 
-    threads = str(detect_physical_cores())
+    threads = str(min(detect_physical_cores(), max(1, (os.cpu_count() or 2) // 2)))
     os.environ.setdefault('OMP_NUM_THREADS', threads)
     os.environ.setdefault('MKL_NUM_THREADS', threads)
     os.environ.setdefault('OPENBLAS_NUM_THREADS', threads)
@@ -91,7 +137,6 @@ configure_environment()
 
 
 def find_mus3d_dir() -> Path:
-    """Dynamically locate the MuS3D repository on any machine."""
     env_dir = os.environ.get('MUS3D_DIR')
     if env_dir:
         p = Path(env_dir).expanduser()
@@ -114,10 +159,6 @@ def find_mus3d_dir() -> Path:
 
 
 def ensure_runtime_python():
-    """
-    If invoked with a bare system Python lacking h5py/numpy/scipy/soundfile,
-    transparently re-exec using an environment that has them (Mus3D venv or demucs uv tool).
-    """
     try:
         import h5py  # noqa: F401
         import numpy  # noqa: F401
@@ -152,7 +193,7 @@ ensure_runtime_python()
 import h5py
 import numpy as np
 import soundfile as sf
-from scipy.signal import fftconvolve, resample_poly
+from scipy.signal import butter, oaconvolve, resample_poly, sosfiltfilt
 from scipy.spatial import ConvexHull, cKDTree
 
 MUSIC = Path(os.environ.get('BINAURAL_MUSIC_DIR', str(Path.home() / 'Music'))).expanduser()
@@ -161,25 +202,21 @@ MUS3D_DIR = find_mus3d_dir()
 DEMUCS_MODEL = os.environ.get('DEMUCS_MODEL', 'htdemucs')
 EXTS = {'.m4a', '.aac', '.mp3', '.flac', '.wav', '.ogg', '.opus'}
 
-# Core 3D zones: (center_azimuth_deg, stereo_width_deg, elevation_deg, distance_m)
-# Positive azimuth = listener's left, 0 = front, +-180 = rear.
-# Drums sit slightly off-axis (+162° with 84° spread -> -156° to +120°) to avoid
-# dead-180° cone-of-confusion internalization while enveloping the rear half of the room.
+# Cohesive "live band in a studio room" layout around the listener:
 CORE_STAGE = {
-    'vocals': (0.0, 14.0, 4.0, 2.0),       # Front-center, eye-level, intimate focus
-    'drums': (162.0, 84.0, -5.0, 3.0),     # Wide rear surround arc (-156° to +120°), grounded
-    'bass': (36.0, 16.0, -10.0, 2.55),     # Front-left low-end anchor
+    'vocals': (0.0, 10.0, 3.0, 1.85),       # Intimate front-center lead vocal
+    'drums': (158.0, 96.0, -4.0, 2.50),     # Cohesive rear-surround drum kit arc
+    'bass': (28.0, 14.0, -8.0, 2.20),       # Tight front-left bass anchor
 }
 
 SPEED = 343.0
 DEFAULT_SOFA = Path.home() / 'Documents/prefs/audio/P0135/HRTF/HRTF/96kHz/P0135_FreeFieldComp_96kHz.sofa'
 SILENCE_DBFS = -55.0
 
-MUS3D_WORKER_CODE = 'import warnings\nwarnings.filterwarnings("ignore", category=UserWarning)\nwarnings.filterwarnings("ignore", category=FutureWarning)\nwarnings.filterwarnings("ignore", category=SyntaxWarning)\n\nimport contextlib\nimport io\nimport json\nimport os\nimport re\nimport sys\nimport time\nfrom pathlib import Path\n\n\ndef detect_physical_cores() -> int:\n    """Dynamically detect physical CPU cores across Linux/macOS/Windows without hardcoding."""\n    try:\n        core_ids = set()\n        for cpu_dir in Path("/sys/devices/system/cpu").glob("cpu[0-9]*"):\n            pkg_file = cpu_dir / "topology/physical_package_id"\n            core_file = cpu_dir / "topology/core_id"\n            if pkg_file.is_file() and core_file.is_file():\n                core_ids.add((pkg_file.read_text().strip(), core_file.read_text().strip()))\n        if core_ids:\n            return max(1, len(core_ids))\n    except Exception:\n        pass\n    try:\n        import psutil\n        phys = psutil.cpu_count(logical=False)\n        if phys:\n            return max(1, int(phys))\n    except Exception:\n        pass\n    logical = os.cpu_count() or 2\n    return max(1, logical // 2 if logical >= 4 else logical)\n\n\nNUM_THREADS = detect_physical_cores()\nos.environ.setdefault("OMP_NUM_THREADS", str(NUM_THREADS))\nos.environ.setdefault("MKL_NUM_THREADS", str(NUM_THREADS))\n\ntry:\n    import certifi\n    os.environ.setdefault("SSL_CERT_FILE", certifi.where())\n    os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())\nexcept Exception:\n    pass\n\nimport numpy as np\nimport soundfile as sf\nimport torch\nimport torchaudio\n\ntorch.set_num_threads(NUM_THREADS)\n\nREPO_ROOT = Path(__file__).resolve().parent\nsys.path.insert(0, str(REPO_ROOT / "src"))\n\nfrom source_embedding_generator import protocol\nfrom source_embedding_generator.separator_io import load_separator, load_seg\nfrom classifiers.stem_classifier import StemClassifier\nfrom utils.torch_common import set_seed\n\nSAMPLE_RATE = 44100\nCHUNK_SEC = 10.0\nOVERLAP_SEC = 1.0\n\n\ndef slug(name: str) -> str:\n    keep = [c if (c.isalnum() or c in "-_") else "_" for c in name]\n    return "".join(keep).strip("_").replace("__", "_") or "source"\n\n\ndef resolve_repo_bleed_map(clf) -> dict[str, str]:\n    core_groups = {"vocals", "drums", "bass"}\n    bleed_map: dict[str, str] = {}\n\n    raw_labels = []\n    for attr_name in ("classes_", "labels", "track_names", "stem_names", "names", "class_names"):\n        val = getattr(clf, attr_name, None)\n        if isinstance(val, (list, tuple, np.ndarray)):\n            raw_labels.extend(str(x) for x in val)\n        elif isinstance(val, dict):\n            raw_labels.extend(str(k) for k in val.keys())\n            raw_labels.extend(str(v) for v in val.values())\n\n    for obj in (clf, protocol):\n        for attr_name in dir(obj):\n            if any(k in attr_name.lower() for k in ("track_to_stem", "stem_to_track", "taxonomy", "hierarchy", "groups", "stem_map")):\n                mapping = getattr(obj, attr_name, None)\n                if isinstance(mapping, dict):\n                    for k, v in mapping.items():\n                        ks, vs = slug(str(k)), slug(str(v))\n                        if vs in core_groups:\n                            bleed_map[ks] = vs\n                        elif ks in core_groups and isinstance(v, (list, tuple, set)):\n                            for item in v:\n                                bleed_map[slug(str(item))] = ks\n\n    for sub in ("src", "dataset", "configs"):\n        base_dir = REPO_ROOT / sub\n        if not base_dir.is_dir():\n            continue\n        for fpath in base_dir.rglob("*"):\n            if fpath.suffix not in (".json", ".py", ".yaml", ".yml") or fpath.stat().st_size > 512_000:\n                continue\n            try:\n                text = fpath.read_text(encoding="utf-8", errors="ignore")\n            except Exception:\n                continue\n            if fpath.suffix == ".json":\n                try:\n                    data = json.loads(text)\n                    if isinstance(data, dict):\n                        for k, v in data.items():\n                            ks = slug(str(k))\n                            if ks in core_groups and isinstance(v, list):\n                                for item in v:\n                                    bleed_map[slug(str(item))] = ks\n                            elif isinstance(v, str) and slug(v) in core_groups:\n                                bleed_map[ks] = slug(v)\n                except Exception:\n                    pass\n            elif fpath.suffix == ".py" and any(w in text for w in ("vocals", "drums", "bass")):\n                for grp in core_groups:\n                    for m in re.finditer(rf"""[\'"]{grp}[\'"]\\s*:\\s*\\[([^\\]]+)\\]""", text, re.IGNORECASE):\n                        for item in re.findall(r"""[\'"]([^\'"]+)[\'"]""", m.group(1)):\n                            bleed_map[slug(item)] = grp\n                    for m in re.finditer(rf"""[\'"]([^\'"]+)[\'"]\\s*:\\s*[\'"]{grp}[\'"]""", text, re.IGNORECASE):\n                        bleed_map[slug(m.group(1))] = grp\n\n    for lbl in raw_labels:\n        s = slug(lbl)\n        if s in bleed_map:\n            continue\n        if s in core_groups:\n            bleed_map[s] = s\n        elif any(k in s for k in ("vocal", "singer", "choir", "voice", "speech", "rap")):\n            bleed_map[s] = "vocals"\n        elif any(k in s for k in ("drum", "kick", "snare", "cymbal", "hi_hat", "hihat", "overhead", "tom")):\n            bleed_map[s] = "drums"\n        elif s.startswith("bass_") or s.endswith("_bass") or s in ("bass", "contrabass"):\n            bleed_map[s] = "bass"\n\n    return bleed_map\n\n\n@torch.no_grad()\ndef main():\n    other_wav = Path(sys.argv[1])\n    out_dir = Path(sys.argv[2])\n    out_dir.mkdir(parents=True, exist_ok=True)\n\n    ckpts = REPO_ROOT / "checkpoints"\n    if torch.cuda.is_available():\n        device = "cuda"\n        hw_desc = f"CUDA ({torch.cuda.get_device_name(0)})"\n    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():\n        device = "mps"\n        hw_desc = "Apple MPS"\n    else:\n        device = "cpu"\n        hw_desc = f"CPU ({NUM_THREADS} threads)"\n\n    t0 = time.time()\n    print(f"  [MuS3D] Loading models on {hw_desc}...", end="", flush=True)\n    with contextlib.redirect_stdout(io.StringIO()):\n        seg = load_seg(str(ckpts / "SEG_mixemb"), device=device, use_ema=False)\n        seg.separator = load_separator(str(ckpts / "BS-Locoformer_query"), device=device, use_ema=False)\n        seg.sep_steps = None\n        seg.sep_churn = 0.0\n        clf = StemClassifier.load(str(ckpts / "classifiers/stem_classifier_pcatrain.pkl"))\n        clf.check_basis(seg)\n    bleed_map = resolve_repo_bleed_map(clf)\n    print(f" done ({time.time() - t0:.1f}s)", flush=True)\n\n    data, sr = sf.read(str(other_wav), dtype="float32", always_2d=True)\n    wav = torch.from_numpy(data.T)\n    if sr != SAMPLE_RATE:\n        wav = torchaudio.functional.resample(wav, sr, SAMPLE_RATE)\n    wav = wav[:2] if wav.shape[0] >= 2 else wav.repeat(2, 1)\n\n    total_samples = wav.shape[-1]\n    chunk_samples = int(CHUNK_SEC * SAMPLE_RATE)\n    ov_samples = int(OVERLAP_SEC * SAMPLE_RATE)\n    hop_samples = chunk_samples - ov_samples\n\n    mono_full = wav.mean(0, keepdim=True)\n    if total_samples <= chunk_samples:\n        disc_seg = torch.nn.functional.pad(mono_full, (0, chunk_samples - total_samples))\n    else:\n        energies = mono_full.squeeze(0).unfold(0, chunk_samples, hop_samples).pow(2).mean(dim=1)\n        best_idx = int(torch.argmax(energies).item())\n        start_i = best_idx * hop_samples\n        disc_seg = mono_full[:, start_i:start_i + chunk_samples]\n\n    t1 = time.time()\n    print("  [MuS3D] Discovering instruments...", end="", flush=True)\n    set_seed(42)\n    with contextlib.redirect_stdout(io.StringIO()):\n        run = seg.inference(\n            disc_seg.unsqueeze(0).to(device),\n            level=protocol.LEVEL_TRACK,\n            max_steps=8,\n            steps=24,\n            churn=0.1,\n            audio=False,\n        )\n\n    raw_names = list(clf.predict(run["emb"], "track"))\n    if not raw_names or run["n"] == 0:\n        print(f" none found ({time.time() - t1:.1f}s)", flush=True)\n        (out_dir / "manifest.json").write_text(json.dumps([]))\n        return\n\n    counts = {}\n    names = []\n    base_slugs = []\n    for nm in raw_names:\n        s = slug(nm)\n        base_slugs.append(s)\n        counts[s] = counts.get(s, 0) + 1\n        names.append(s if counts[s] == 1 else f"{s}_{counts[s]}")\n\n    num_sources = len(names)\n    print(f" found {num_sources}: {\', \'.join(names)} ({time.time() - t1:.1f}s)", flush=True)\n\n    accum = np.zeros((num_sources, 2, total_samples), dtype=np.float64)\n    weights = np.zeros(total_samples, dtype=np.float64)\n\n    starts = list(range(0, max(1, total_samples - chunk_samples + 1), hop_samples))\n    if starts[-1] + chunk_samples < total_samples:\n        starts.append(max(0, total_samples - chunk_samples))\n\n    total_chunks = len(starts)\n    t2 = time.time()\n    for idx, s_idx in enumerate(starts):\n        c_start = time.time()\n        e_idx = min(total_samples, s_idx + chunk_samples)\n        seg_len = e_idx - s_idx\n        chunk = wav[:, s_idx:e_idx]\n        if seg_len < chunk_samples:\n            chunk = torch.nn.functional.pad(chunk, (0, chunk_samples - seg_len))\n\n        with contextlib.redirect_stdout(io.StringIO()):\n            audio = seg.separate(chunk.unsqueeze(0).to(device), run)\n        est = audio["est"][:, :, :seg_len].detach().float().cpu().numpy()\n\n        win = np.ones(seg_len, dtype=np.float64)\n        if idx > 0 and ov_samples > 0:\n            fi = min(ov_samples, seg_len)\n            win[:fi] *= 0.5 * (1.0 - np.cos(np.pi * np.arange(fi) / fi))\n        if idx < total_chunks - 1 and ov_samples > 0:\n            fo = min(ov_samples, seg_len)\n            win[-fo:] *= 0.5 * (1.0 + np.cos(np.pi * np.arange(fo) / fo))\n\n        accum[:, :, s_idx:e_idx] += est * win[None, None, :]\n        weights[s_idx:e_idx] += win\n\n        elapsed = time.time() - t2\n        eta = (elapsed / (idx + 1)) * (total_chunks - (idx + 1))\n        print(\n            f"\\r  [MuS3D] Separating: chunk {idx + 1}/{total_chunks} "\n            f"({time.time() - c_start:.1f}s/chunk, ETA {eta:.0f}s)   ",\n            end="",\n            flush=True,\n        )\n    print(f"\\n  [MuS3D] Separation complete in {time.time() - t2:.1f}s", flush=True)\n\n    valid = weights > 1e-8\n    accum[:, :, valid] /= weights[None, None, valid]\n\n    manifest = []\n    for i, nm in enumerate(names):\n        base_s = base_slugs[i]\n        bleed_target = bleed_map.get(base_s)\n        if bleed_target is None:\n            if any(k in base_s for k in ("vocal", "singer", "choir", "voice", "speech", "rap")):\n                bleed_target = "vocals"\n            elif any(k in base_s for k in ("drum", "kick", "snare", "cymbal", "hi_hat", "hihat", "overhead", "tom")):\n                bleed_target = "drums"\n            elif base_s.startswith("bass_") or base_s.endswith("_bass") or base_s in ("bass", "contrabass"):\n                bleed_target = "bass"\n\n        out_path = out_dir / f"{nm}.wav"\n        sf.write(str(out_path), accum[i].T, SAMPLE_RATE, format="WAV", subtype="PCM_24")\n        manifest.append({\n            "name": nm,\n            "base_label": base_s,\n            "bleed_target": bleed_target,\n            "path": str(out_path),\n        })\n\n    (out_dir / "manifest.json").write_text(json.dumps(manifest))\n\n\nif __name__ == "__main__":\n    main()\n'
+MUS3D_WORKER_CODE = 'import warnings\nwarnings.filterwarnings("ignore", category=UserWarning)\nwarnings.filterwarnings("ignore", category=FutureWarning)\nwarnings.filterwarnings("ignore", category=SyntaxWarning)\n\nimport contextlib\nimport io\nimport json\nimport os\nimport re\nimport sys\nimport time\nfrom pathlib import Path\n\n\ndef detect_physical_cores() -> int:\n    try:\n        core_ids = set()\n        for cpu_dir in Path("/sys/devices/system/cpu").glob("cpu[0-9]*"):\n            pkg_file = cpu_dir / "topology/physical_package_id"\n            core_file = cpu_dir / "topology/core_id"\n            if pkg_file.is_file() and core_file.is_file():\n                core_ids.add((pkg_file.read_text().strip(), core_file.read_text().strip()))\n        if core_ids:\n            return max(1, len(core_ids))\n    except Exception:\n        pass\n    try:\n        import psutil\n        phys = psutil.cpu_count(logical=False)\n        if phys:\n            return max(1, int(phys))\n    except Exception:\n        pass\n    logical = os.cpu_count() or 2\n    return max(1, logical // 2 if logical >= 4 else logical)\n\n\nNUM_THREADS = min(detect_physical_cores(), max(1, (os.cpu_count() or 2) // 2))\nos.environ.setdefault("OMP_NUM_THREADS", str(NUM_THREADS))\nos.environ.setdefault("MKL_NUM_THREADS", str(NUM_THREADS))\n\ntry:\n    import certifi\n    os.environ.setdefault("SSL_CERT_FILE", certifi.where())\n    os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())\nexcept Exception:\n    pass\n\nimport numpy as np\nimport soundfile as sf\nimport torch\nimport torchaudio\n\ntorch.set_num_threads(NUM_THREADS)\n\nREPO_ROOT = Path(__file__).resolve().parent\nsys.path.insert(0, str(REPO_ROOT / "src"))\n\nfrom source_embedding_generator import protocol\nfrom source_embedding_generator.separator_io import load_separator, load_seg\nfrom classifiers.stem_classifier import StemClassifier\nfrom utils.torch_common import set_seed\n\nSAMPLE_RATE = 44100\nCHUNK_SEC = 10.0\nOVERLAP_SEC = 1.0\n\n\ndef slug(name: str) -> str:\n    keep = [c if (c.isalnum() or c in "-_") else "_" for c in name]\n    return "".join(keep).strip("_").replace("__", "_") or "source"\n\n\ndef resolve_repo_bleed_map(clf) -> dict[str, str]:\n    core_groups = {"vocals", "drums", "bass"}\n    bleed_map: dict[str, str] = {}\n\n    raw_labels = []\n    for attr_name in ("classes_", "labels", "track_names", "stem_names", "names", "class_names"):\n        val = getattr(clf, attr_name, None)\n        if isinstance(val, (list, tuple, np.ndarray)):\n            raw_labels.extend(str(x) for x in val)\n        elif isinstance(val, dict):\n            raw_labels.extend(str(k) for k in val.keys())\n            raw_labels.extend(str(v) for v in val.values())\n\n    for obj in (clf, protocol):\n        for attr_name in dir(obj):\n            if any(k in attr_name.lower() for k in ("track_to_stem", "stem_to_track", "taxonomy", "hierarchy", "groups", "stem_map")):\n                mapping = getattr(obj, attr_name, None)\n                if isinstance(mapping, dict):\n                    for k, v in mapping.items():\n                        ks, vs = slug(str(k)), slug(str(v))\n                        if vs in core_groups:\n                            bleed_map[ks] = vs\n                        elif ks in core_groups and isinstance(v, (list, tuple, set)):\n                            for item in v:\n                                bleed_map[slug(str(item))] = ks\n\n    for sub in ("src", "dataset", "configs"):\n        base_dir = REPO_ROOT / sub\n        if not base_dir.is_dir():\n            continue\n        for fpath in base_dir.rglob("*"):\n            if fpath.suffix not in (".json", ".py", ".yaml", ".yml") or fpath.stat().st_size > 512_000:\n                continue\n            try:\n                text = fpath.read_text(encoding="utf-8", errors="ignore")\n            except Exception:\n                continue\n            if fpath.suffix == ".json":\n                try:\n                    data = json.loads(text)\n                    if isinstance(data, dict):\n                        for k, v in data.items():\n                            ks = slug(str(k))\n                            if ks in core_groups and isinstance(v, list):\n                                for item in v:\n                                    bleed_map[slug(str(item))] = ks\n                            elif isinstance(v, str) and slug(v) in core_groups:\n                                bleed_map[ks] = slug(v)\n                except Exception:\n                    pass\n            elif fpath.suffix == ".py" and any(w in text for w in ("vocals", "drums", "bass")):\n                for grp in core_groups:\n                    for m in re.finditer(rf"""[\'"]{grp}[\'"]\\s*:\\s*\\[([^\\]]+)\\]""", text, re.IGNORECASE):\n                        for item in re.findall(r"""[\'"]([^\'"]+)[\'"]""", m.group(1)):\n                            bleed_map[slug(item)] = grp\n                    for m in re.finditer(rf"""[\'"]([^\'"]+)[\'"]\\s*:\\s*[\'"]{grp}[\'"]""", text, re.IGNORECASE):\n                        bleed_map[slug(m.group(1))] = grp\n\n    for lbl in raw_labels:\n        s = slug(lbl)\n        if s in bleed_map:\n            continue\n        if s in core_groups:\n            bleed_map[s] = s\n        elif any(k in s for k in ("vocal", "singer", "choir", "voice", "speech", "rap")):\n            bleed_map[s] = "vocals"\n        elif any(k in s for k in ("drum", "kick", "snare", "cymbal", "hi_hat", "hihat", "overhead", "tom")):\n            bleed_map[s] = "drums"\n        elif s.startswith("bass_") or s.endswith("_bass") or s in ("bass", "contrabass"):\n            bleed_map[s] = "bass"\n\n    return bleed_map\n\n\n@torch.no_grad()\ndef main():\n    other_wav = Path(sys.argv[1])\n    out_dir = Path(sys.argv[2])\n    out_dir.mkdir(parents=True, exist_ok=True)\n    ckpt_path = out_dir / "chunk_checkpoint.npz"\n\n    ckpts = REPO_ROOT / "checkpoints"\n    if torch.cuda.is_available():\n        device = "cuda"\n        hw_desc = f"CUDA ({torch.cuda.get_device_name(0)})"\n    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():\n        device = "mps"\n        hw_desc = "Apple MPS"\n    else:\n        device = "cpu"\n        hw_desc = f"CPU ({NUM_THREADS} threads)"\n\n    t0 = time.time()\n    print(f"  [MuS3D] Loading models on {hw_desc}...", end="", flush=True)\n    with contextlib.redirect_stdout(io.StringIO()):\n        seg = load_seg(str(ckpts / "SEG_mixemb"), device=device, use_ema=False)\n        seg.separator = load_separator(str(ckpts / "BS-Locoformer_query"), device=device, use_ema=False)\n        seg.sep_steps = None\n        seg.sep_churn = 0.0\n        clf = StemClassifier.load(str(ckpts / "classifiers/stem_classifier_pcatrain.pkl"))\n        clf.check_basis(seg)\n    bleed_map = resolve_repo_bleed_map(clf)\n    print(f" done ({time.time() - t0:.1f}s)", flush=True)\n\n    data, sr = sf.read(str(other_wav), dtype="float32", always_2d=True)\n    wav = torch.from_numpy(data.T)\n    if sr != SAMPLE_RATE:\n        wav = torchaudio.functional.resample(wav, sr, SAMPLE_RATE)\n    wav = wav[:2] if wav.shape[0] >= 2 else wav.repeat(2, 1)\n\n    total_samples = wav.shape[-1]\n    chunk_samples = int(CHUNK_SEC * SAMPLE_RATE)\n    ov_samples = int(OVERLAP_SEC * SAMPLE_RATE)\n    hop_samples = chunk_samples - ov_samples\n\n    mono_full = wav.mean(0, keepdim=True)\n    if total_samples <= chunk_samples:\n        disc_seg = torch.nn.functional.pad(mono_full, (0, chunk_samples - total_samples))\n    else:\n        energies = mono_full.squeeze(0).unfold(0, chunk_samples, hop_samples).pow(2).mean(dim=1)\n        best_idx = int(torch.argmax(energies).item())\n        start_i = best_idx * hop_samples\n        disc_seg = mono_full[:, start_i:start_i + chunk_samples]\n\n    t1 = time.time()\n    print("  [MuS3D] Discovering instruments...", end="", flush=True)\n    set_seed(42)\n    with contextlib.redirect_stdout(io.StringIO()):\n        run = seg.inference(\n            disc_seg.unsqueeze(0).to(device),\n            level=protocol.LEVEL_TRACK,\n            max_steps=8,\n            steps=24,\n            churn=0.1,\n            audio=False,\n        )\n\n    raw_names = list(clf.predict(run["emb"], "track"))\n    if not raw_names or run["n"] == 0:\n        print(f" none found ({time.time() - t1:.1f}s)", flush=True)\n        (out_dir / "manifest.json").write_text(json.dumps([]))\n        return\n\n    counts = {}\n    names = []\n    base_slugs = []\n    for nm in raw_names:\n        s = slug(nm)\n        base_slugs.append(s)\n        counts[s] = counts.get(s, 0) + 1\n        names.append(s if counts[s] == 1 else f"{s}_{counts[s]}")\n\n    num_sources = len(names)\n    print(f" found {num_sources}: {\', \'.join(names)} ({time.time() - t1:.1f}s)", flush=True)\n\n    starts = list(range(0, max(1, total_samples - chunk_samples + 1), hop_samples))\n    if starts[-1] + chunk_samples < total_samples:\n        starts.append(max(0, total_samples - chunk_samples))\n    total_chunks = len(starts)\n\n    start_chunk = 0\n    accum = np.zeros((num_sources, 2, total_samples), dtype=np.float64)\n    weights = np.zeros(total_samples, dtype=np.float64)\n\n    if ckpt_path.is_file():\n        try:\n            ckpt = np.load(str(ckpt_path), allow_pickle=True)\n            saved_names = list(ckpt["names"])\n            saved_next = int(ckpt["next_chunk"])\n            if saved_names == names and ckpt["accum"].shape == accum.shape and 0 < saved_next < total_chunks:\n                accum = ckpt["accum"]\n                weights = ckpt["weights"]\n                start_chunk = saved_next\n                print(f"  [MuS3D] Resuming from checkpoint at chunk {start_chunk + 1}/{total_chunks}", flush=True)\n        except Exception:\n            start_chunk = 0\n\n    t2 = time.time()\n    for idx in range(start_chunk, total_chunks):\n        s_idx = starts[idx]\n        c_start = time.time()\n        e_idx = min(total_samples, s_idx + chunk_samples)\n        seg_len = e_idx - s_idx\n        chunk = wav[:, s_idx:e_idx]\n        if seg_len < chunk_samples:\n            chunk = torch.nn.functional.pad(chunk, (0, chunk_samples - seg_len))\n\n        with contextlib.redirect_stdout(io.StringIO()):\n            audio = seg.separate(chunk.unsqueeze(0).to(device), run)\n        est = audio["est"][:, :, :seg_len].detach().float().cpu().numpy()\n\n        # Avoid independent chunk RMS gains; overlap-add blends estimates.\n\n        win = np.ones(seg_len, dtype=np.float64)\n        if idx > 0 and ov_samples > 0:\n            fi = min(ov_samples, seg_len)\n            win[:fi] *= 0.5 * (1.0 - np.cos(np.pi * np.arange(fi) / fi))\n        if idx < total_chunks - 1 and ov_samples > 0:\n            fo = min(ov_samples, seg_len)\n            win[-fo:] *= 0.5 * (1.0 + np.cos(np.pi * np.arange(fo) / fo))\n\n        accum[:, :, s_idx:e_idx] += est * win[None, None, :]\n        weights[s_idx:e_idx] += win\n\n        tmp_ckpt = out_dir / "chunk_checkpoint.tmp.npz"\n        np.savez(\n            str(tmp_ckpt),\n            names=np.array(names, dtype=object),\n            next_chunk=np.array(idx + 1, dtype=np.int64),\n            accum=accum,\n            weights=weights,\n        )\n        os.replace(tmp_ckpt, ckpt_path)\n\n        done_now = idx - start_chunk + 1\n        elapsed = time.time() - t2\n        eta = (elapsed / done_now) * (total_chunks - (idx + 1))\n        print(\n            f"\\r  [MuS3D] Separating: chunk {idx + 1}/{total_chunks} "\n            f"({time.time() - c_start:.1f}s/chunk, ETA {eta:.0f}s)   ",\n            end="",\n            flush=True,\n        )\n    print(f"\\n  [MuS3D] Separation complete in {time.time() - t2:.1f}s", flush=True)\n\n    valid = weights > 1e-8\n    accum[:, :, valid] /= weights[None, None, valid]\n\n    manifest = []\n    for i, nm in enumerate(names):\n        base_s = base_slugs[i]\n        bleed_target = bleed_map.get(base_s)\n        if bleed_target is None:\n            if any(k in base_s for k in ("vocal", "singer", "choir", "voice", "speech", "rap")):\n                bleed_target = "vocals"\n            elif any(k in base_s for k in ("drum", "kick", "snare", "cymbal", "hi_hat", "hihat", "overhead", "tom")):\n                bleed_target = "drums"\n            elif base_s.startswith("bass_") or base_s.endswith("_bass") or base_s in ("bass", "contrabass"):\n                bleed_target = "bass"\n\n        out_path = out_dir / f"{nm}.wav"\n        sf.write(str(out_path), accum[i].T, SAMPLE_RATE, format="WAV", subtype="PCM_24")\n        manifest.append({\n            "name": nm,\n            "base_label": base_s,\n            "bleed_target": bleed_target,\n            "path": str(out_path),\n        })\n\n    (out_dir / "manifest.json").write_text(json.dumps(manifest))\n    if ckpt_path.is_file():\n        ckpt_path.unlink()\n\n\nif __name__ == "__main__":\n    main()\n'
 
 
 def pause_before_close(prompt='Press any key to close...'):
-    """Equivalent to bash `read -n 1 -rsp` so popup terminals stay open until a key is pressed."""
     if not sys.stdin.isatty():
         return
     try:
@@ -197,7 +234,6 @@ def pause_before_close(prompt='Press any key to close...'):
 
 
 def wrap_deg(deg):
-    """Normalize any angle in degrees into [-180.0, 180.0]."""
     return float(((deg + 180.0) % 360.0) - 180.0)
 
 
@@ -211,8 +247,6 @@ def attr(obj, key, default=''):
 
 
 class SphericalHRIRInterpolator:
-    """Continuous barycentric interpolation on any closed 4-pi SOFA spherical mesh."""
-
     def __init__(self, dirs):
         self.dirs = np.asarray(dirs, dtype=np.float64)
         hull = ConvexHull(self.dirs)
@@ -310,7 +344,6 @@ def load_sofa(path):
 
 
 def apply_fractional_delay(sig, delay_samples):
-    """Apply exact integer + 33-tap Kaiser-sinc fractional delay with fixed 16-sample latency."""
     whole = int(np.floor(delay_samples))
     frac = float(delay_samples - whole)
     if frac > 1e-8:
@@ -323,10 +356,6 @@ def apply_fractional_delay(sig, delay_samples):
 
 
 def directional_hrir(ir, interp, delays, fs, az, el, is_minphase):
-    """
-    Compute binaural HRIR pair for (az, el) using barycentric interpolation
-    across the enclosing SOFA spherical triangle, preserving per-vertex arrival delays.
-    """
     a, e = np.deg2rad([az, el])
     d = np.array([np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), np.sin(e)])
     verts, weights = interp.query(d)
@@ -369,45 +398,22 @@ def has_audio(stereo_signal, threshold_db=SILENCE_DBFS):
     return db > threshold_db
 
 
-def align_and_add_bleed(core_stereo, bleed_stereo):
-    """
-    Sample-align and sum a MuS3D bleed stem back into its parent Demucs stem
-    so all audio energy is reunited in the same 3D spatial zone without phase mismatch.
-    """
-    n_core = len(core_stereo)
-    n_bleed = len(bleed_stereo)
-    if n_bleed < n_core:
-        bleed_stereo = np.pad(bleed_stereo, ((0, n_core - n_bleed), (0, 0)))
-    elif n_bleed > n_core:
-        bleed_stereo = bleed_stereo[:n_core]
-    return core_stereo + bleed_stereo
-
-
 def _zone_profile_for_instrument(stem_key):
-    """
-    Choose psychoacoustically tuned stereo width (deg), elevation (deg), and distance (m)
-    based on the discovered instrument type while keeping elevations within [-10°, +22°]
-    to avoid high-frequency pinna notch coloration on non-individualized HRTFs.
-    """
     lbl = stem_key.lower()
-    if any(k in lbl for k in ('pad', 'string', 'choir', 'organ', 'ambient', 'fx')):
-        return 30.0, 18.0, 2.85   # Wide, elevated atmospheric bed
+    if any(k in lbl for k in ('pad', 'string', 'choir', 'organ', 'ambient', 'fx', 'residual')):
+        return 24.0, 10.0, 2.40
     if any(k in lbl for k in ('piano', 'keys', 'synth', 'harp')):
-        return 22.0, 10.0, 2.55   # Medium-wide harmonic layer slightly above ear level
+        return 18.0, 6.0, 2.20
     if any(k in lbl for k in ('guitar', 'banjo', 'mandolin', 'ukulele', 'plucked')):
-        return 18.0, 2.0, 2.40    # Focused, punchy ear-level instrument body
+        return 16.0, 2.0, 2.15
     if any(k in lbl for k in ('brass', 'flute', 'reed', 'wind', 'horn', 'sax')):
-        return 16.0, 14.0, 2.65   # Crisp, slightly elevated horn/wind section
+        return 14.0, 8.0, 2.25
     if 'percussion' in lbl:
-        return 26.0, 12.0, 2.75   # Elevated auxiliary percussion shimmer
-    return 20.0, 6.0, 2.50
+        return 20.0, 8.0, 2.35
+    return 18.0, 4.0, 2.20
 
 
 def build_dynamic_stage(active_core_names, discovered_names):
-    """
-    Distribute stems across a 360° spherical band arrangement with instrument-aware
-    stereo widths, staggered elevations (-10° to +22°), and anti-masking spacing.
-    """
     stage = {}
     for name in active_core_names:
         stage[name] = CORE_STAGE[name]
@@ -417,32 +423,32 @@ def build_dynamic_stage(active_core_names, discovered_names):
         return stage
 
     candidate_slots = [
-        -38.0,   # Front-right (symmetrically balances bass at +36°)
-        -85.0,   # Direct right side
-        85.0,    # Direct left side
-        -122.0,  # Rear-right
-        118.0,   # Rear-left (clear of drums arc)
-        -62.0,   # Mid-front right
-        62.0,    # Mid-front left
-        -104.0,  # Mid-rear right
-        102.0,   # Mid-rear left
-        -22.0,   # Inner front-right
-        138.0,   # Far rear-left
-        -140.0,  # Far rear-right
+        -32.0,   # Front-right (balances bass at +28°)
+        -72.0,   # Mid-right
+        72.0,    # Mid-left
+        -108.0,  # Rear-right (just ahead of drum arc)
+        104.0,   # Rear-left (just ahead of drum arc)
+        -52.0,   # Inner front-right
+        52.0,    # Inner front-left
+        -90.0,   # Direct right
+        90.0,    # Direct left
+        -126.0,  # Outer rear-right
+        122.0,   # Outer rear-left
+        -18.0,   # Near center-right
     ]
 
-    el_offsets = [0.0, 4.0, -6.0, 6.0, -4.0, 2.0]
-    dist_offsets = [0.0, 0.15, -0.10, 0.20, -0.05]
+    el_offsets = [0.0, 2.0, -3.0, 3.0, -2.0, 1.0]
+    dist_offsets = [0.0, 0.08, -0.05, 0.12, -0.04]
 
     for idx, name in enumerate(discovered_names):
         if idx < len(candidate_slots):
             center_az = candidate_slots[idx]
         else:
-            center_az = wrap_deg(-150.0 + (300.0 * idx / max(1, n)))
+            center_az = wrap_deg(-135.0 + (270.0 * idx / max(1, n)))
 
         base_w, base_el, base_dist = _zone_profile_for_instrument(name)
-        el = float(np.clip(base_el + el_offsets[idx % len(el_offsets)], -10.0, 22.0))
-        dist = float(np.clip(base_dist + dist_offsets[idx % len(dist_offsets)], 2.25, 3.15))
+        el = float(np.clip(base_el + el_offsets[idx % len(el_offsets)], -8.0, 14.0))
+        dist = float(np.clip(base_dist + dist_offsets[idx % len(dist_offsets)], 2.05, 2.60))
         stage[name] = (center_az, base_w, el, dist)
 
     return stage
@@ -472,6 +478,27 @@ def encode_alac_with_metadata(raw_wav, original_source, temp_m4a, target_fs):
         str(temp_m4a),
     ]
     subprocess.run(cmd, check=True)
+
+
+def load_cached_mus3d_entries(mus3d_out_dir):
+    manifest_file = mus3d_out_dir / 'manifest.json'
+    if not manifest_file.is_file():
+        return None
+    try:
+        entries = json.loads(manifest_file.read_text(encoding='utf-8'))
+    except Exception:
+        return None
+    if not isinstance(entries, list):
+        return None
+    for item in entries:
+        p = Path(item.get('path', ''))
+        if not p.is_file():
+            alt = mus3d_out_dir / f"{item.get('name', '')}.wav"
+            if alt.is_file():
+                item['path'] = str(alt)
+            else:
+                return None
+    return entries
 
 
 def run_mus3d_full_track(other_wav, mus3d_out_dir):
@@ -506,7 +533,6 @@ def run_mus3d_full_track(other_wav, mus3d_out_dir):
 
 
 def load_and_resample_stereo(wav_path, target_fs):
-    """Load audio as [N, 2] float64 stereo and resample to target_fs without collapsing to mono."""
     data, rate = sf.read(wav_path, always_2d=True, dtype='float64')
     if data.shape[1] == 1:
         stereo = np.repeat(data, 2, axis=1)
@@ -521,32 +547,270 @@ def load_and_resample_stereo(wav_path, target_fs):
     return stereo
 
 
-def convert_one(source, playlist, sofa, output_dir, keep_stems):
+def match_length(sig, n):
+    if len(sig) < n:
+        return np.pad(sig, ((0, n - len(sig)), (0, 0)))
+    if len(sig) > n:
+        return sig[:n]
+    return sig
+
+
+def _sanitize_other_block(discovered_stems, ref_other, fs):
+    """
+    Eliminate MuS3D's 'weird sounds' and uneven loudness at the source:
+    1. Project each MuS3D stem onto Demucs's clean ground-truth other.wav in 20ms STFT frames,
+       capping any time-frequency bin to 1.05x of other.wav so hallucinated warbles and chunk-to-chunk
+       volume spikes are stripped out cleanly.
+    2. Recover the exact residual (`ref_other - sum(cleaned_mus3d)`) as `other_ambient_bed` so 100%
+       of the song's original harmonic content and natural loudness envelope are preserved.
+    """
+    n = len(ref_other)
+    if not discovered_stems:
+        return {'other_ambient_bed': ref_other}
+
+    n_fft = 2048
+    hop = 512
+    win = np.hanning(n_fft)
+
+    def stft_2ch(x):
+        pad = n_fft
+        xp = np.pad(x, ((pad, pad), (0, 0)))
+        num_frames = 1 + (len(xp) - n_fft) // hop
+        frames = np.lib.stride_tricks.sliding_window_view(xp, n_fft, axis=0)[::hop][:num_frames]
+        return np.fft.rfft(frames * win[None, None, :], axis=-1)
+
+    def istft_2ch(S, target_len):
+        pad = n_fft
+        num_frames = S.shape[0]
+        out_len = (num_frames - 1) * hop + n_fft
+        y = np.zeros((out_len, 2), dtype=np.float64)
+        wsum = np.zeros(out_len, dtype=np.float64)
+        frames = np.fft.irfft(S, n=n_fft, axis=-1) * win[None, None, :]
+        win_sq = win ** 2
+        for i in range(num_frames):
+            pos = i * hop
+            y[pos:pos + n_fft] += frames[i].T
+            wsum[pos:pos + n_fft] += win_sq
+        valid = wsum > 1e-8
+        y[valid] /= wsum[valid, None]
+        return y[pad:pad + target_len]
+
+    S_ref = stft_2ch(ref_other)
+    mag_ref = np.abs(S_ref)
+    eps = 1e-8
+
+    S_sum = np.zeros_like(S_ref)
+    cleaned_stems = {}
+
+    for k, s in discovered_stems.items():
+        s_aligned = match_length(s, n)
+        S_k = stft_2ch(s_aligned)
+        mag_k = np.abs(S_k)
+
+        cap_ratio = np.minimum(1.0, (1.05 * mag_ref) / np.maximum(mag_k, eps))
+        S_k_clean = S_k * cap_ratio
+        S_sum += S_k_clean
+        cleaned_stems[k] = S_k_clean
+
+    mag_sum = np.abs(S_sum)
+    total_cap = np.minimum(1.0, mag_ref / np.maximum(mag_sum, eps))
+
+    out_stems = {}
+    reconstructed_sum = np.zeros_like(ref_other)
+    for k, S_k_clean in cleaned_stems.items():
+        stem_time = istft_2ch(S_k_clean * total_cap, n)
+        out_stems[k] = stem_time
+        reconstructed_sum += stem_time
+
+    residual = ref_other - reconstructed_sum
+    # Full-track residual is calculated after joining all blocks.
+    return out_stems
+
+
+
+def sanitize_and_reconstruct_other(discovered_stems, ref_other, fs):
+    """Process short overlapping-context blocks to bound STFT working memory."""
+    if not discovered_stems:
+        return {'other_ambient_bed': ref_other}
+    n = len(ref_other)
+    if not n:
+        return {'other_ambient_bed': ref_other}
+    # 5-second blocks; 2048-sample context prevents artificial FFT boundaries.
+    block = max(2048, int(fs * 5))
+    context = 2048
+    keys = list(discovered_stems)
+    # Allocate only the output stems, not full-track complex STFT arrays.
+    outputs = {key: np.zeros_like(ref_other) for key in keys}
+    count = (n + block - 1) // block
+    print(f'  [MuS3D] Cleaning {len(keys)} stems in {count} bounded blocks...', flush=True)
+    for idx, start in enumerate(range(0, n, block), 1):
+        end = min(n, start + block)
+        lo = max(0, start - context)
+        hi = min(n, end + context)
+        slices = {key: value[lo:hi] if len(value) >= hi else match_length(value, hi)[lo:hi] for key, value in discovered_stems.items()}
+        cleaned = _sanitize_other_block(slices, ref_other[lo:hi], fs)
+        trim = slice(start - lo, end - lo)
+        for key in keys:
+            if key in cleaned:
+                outputs[key][start:end] = cleaned[key][trim]
+        print(f'\r  [MuS3D] Cleaning: {idx}/{count} blocks', end='', flush=True)
+    print('', flush=True)
+    outputs = {key: value for key, value in outputs.items() if has_audio(value)}
+    reconstruction = np.zeros_like(ref_other)
+    for value in outputs.values():
+        reconstruction += value
+    residual = ref_other - reconstruction
+    outputs['other_ambient_bed'] = residual
+    return outputs
+
+
+def make_hall_impulse(fs, seed, cross=False):
+    """Deterministic synthetic spacious-hall reflection response, wet-only."""
+    rng = np.random.default_rng(seed)
+    duration = 2.6
+    n = int(fs * duration)
+    ir = np.zeros(n, dtype=np.float64)
+    # Long initial gap and diffuse early reflections, not a small-room slap.
+    early_ms = [46, 63, 81, 107, 139, 178, 224, 285]
+    for idx, ms in enumerate(early_ms):
+        delay = int(fs * (ms / 1000 + (0.011 if cross else 0.0)))
+        if delay < n:
+            ir[delay] += (0.16 if not cross else 0.10) * (0.79 ** idx) * (-1 if idx % 3 == 0 else 1)
+    # Sparse late reflections with an approximately 2.2-second RT60.
+    # Small impulses avoid creating a dense, harsh white-noise reverb tail.
+    count = 3200
+    indices = rng.integers(int(fs * .30), n, size=count)
+    times = indices / fs
+    envelope = np.power(10.0, -3.0 * times / 2.2)
+    ir[indices] += rng.normal(size=count) * envelope * (0.010 if not cross else 0.008)
+    # Gentle high-frequency rolloff across late reflections.
+    ir = np.convolve(ir, np.array([0.15, 0.35, 0.35, 0.15]), mode='full')[:n]
+    return ir
+
+
+def ensemble_layout(index, total):
+    """Create a layout from the actual discovered stem count, not label names.
+
+    Every discovered source receives a distinct angular slot and two depth rows.
+    No instrument taxonomy or fixed list of instrument names is required.
+    """
+    total = max(1, total)
+    # Distribute across a wide 260-degree arc, alternating left and right.
+    rank = index // 2
+    side = -1 if index % 2 == 0 else 1
+    radius = 25.0 + 105.0 * (rank + 0.5) / max(1, (total + 1) // 2)
+    azimuth = side * radius
+    width = min(36.0, max(12.0, 260.0 / total * 0.65))
+    # Stagger the ensemble in depth and height independently of instrument name.
+    depth = 5.0 + 3.5 * ((index * 0.61803398875) % 1.0)
+    height = 1.40 + 1.20 * ((index * 0.41421356237) % 1.0)
+    return azimuth, width, depth, height, True
+
+
+def apply_room_glue_and_master(out, fs):
+    """Wide synthetic concert hall with bounded-memory stereo reverb."""
+    n = len(out)
+    if not n:
+        return out
+    block = max(4096, int(fs * 3))
+    count = (n + block - 1) // block
+    kernels = ((make_hall_impulse(fs, 101), make_hall_impulse(fs, 202, True)),
+               (make_hall_impulse(fs, 303, True), make_hall_impulse(fs, 404)))
+    wet_level = 0.16
+    with tempfile.TemporaryDirectory(prefix='binaural-hall-') as tmp:
+        wet = np.memmap(str(Path(tmp) / 'hall.dat'), mode='w+', dtype='float64', shape=out.shape)
+        wet[:] = 0
+        print(f'  [Hall] Rendering 2.6-second diffuse reflections in {count} blocks...', flush=True)
+        for idx, start in enumerate(range(0, n, block), 1):
+            end = min(n, start + block)
+            for input_ch in range(2):
+                source = out[start:end, input_ch]
+                for output_ch in range(2):
+                    response = oaconvolve(source, kernels[input_ch][output_ch])
+                    stop = min(n, start + len(response))
+                    wet[start:stop, output_ch] += response[:stop-start]
+            if idx == 1 or idx % 5 == 0 or idx == count:
+                print(f'\r  [Hall] Reflections: {idx}/{count}', end='', flush=True)
+        print('', flush=True)
+        peak_rms = 0.0
+        print('  [Hall] Mixing spacious ambience and measuring loudness...', flush=True)
+        for start in range(0, n, block):
+            end = min(n, start + block)
+            out[start:end] += wet_level * wet[start:end]
+            x = out[start:end]
+            peak_rms = max(peak_rms, float(np.sqrt(np.max(np.mean(x*x, axis=1)))))
+        del wet
+    # Match original active-frame RMS normalization, without a full-track mask.
+    sum_sq = 0.0
+    samples = 0
+    all_sq = 0.0
+    if peak_rms > 1e-8:
+        for start in range(0, n, block):
+            x = out[start:min(n, start + block)]
+            power = np.mean(x*x, axis=1)
+            active = power > (peak_rms * 0.15)**2
+            sum_sq += float(np.sum(power[active])) * 2
+            samples += int(np.count_nonzero(active)) * 2
+            all_sq += float(np.sum(power)) * 2
+        ref_rms = np.sqrt(sum_sq / samples) if samples else np.sqrt(all_sq / (2*n))
+        gain = (10.0**(-15.5 / 20.0) / ref_rms) if ref_rms > 1e-8 else 1.0
+    else:
+        gain = 1.0
+    print('  [Master] Applying gain and soft peak limiting...', flush=True)
+    ceiling, threshold = 0.96, 0.85
+    headroom = ceiling - threshold
+    for idx, start in enumerate(range(0, n, block), 1):
+        x = out[start:min(n, start + block)]
+        x *= gain
+        if np.max(np.abs(x)) > ceiling:
+            mask = np.abs(x) > threshold
+            x[mask] = np.sign(x[mask]) * (threshold + headroom * np.tanh((np.abs(x[mask]) - threshold) / headroom))
+        print(f'\r  [Master] Finalizing: {idx}/{count}', end='', flush=True)
+    print('', flush=True)
+    return out
+
+
+def find_existing_target(output_dir, source):
+    exact = output_dir / (source.stem + '.m4a')
+    if exact.exists():
+        return exact
+    if output_dir.is_dir():
+        stem_lower = source.stem.lower()
+        for p in output_dir.iterdir():
+            if p.is_file() and p.stem.lower() == stem_lower and p.suffix.lower() in EXTS:
+                return p
+    return None
+
+
+def convert_one(source, playlist, sofa, output_dir, keep_stems, re_render=False, refresh_mus3d=False):
     ir, fs, interp, delays, is_minphase = sofa
     key = hashlib.sha256(str(source.resolve()).encode()).hexdigest()[:12]
     stem_name = re.sub(r'[^A-Za-z0-9_.-]+', '_', source.stem)[:70] + '_' + key
     demucs_dir = DEMUCS_ROOT / DEMUCS_MODEL / stem_name
     mus3d_dir = DEMUCS_ROOT / 'mus3d' / stem_name
 
-    target = output_dir / (source.stem + '.m4a')
-    if target.exists():
-        print(f'Already exists, skipping: {target.name}')
-        return target
+    existing_target = find_existing_target(output_dir, source)
+    if existing_target is not None and not re_render:
+        print(f'Already exists, skipping (use --re-render to overwrite): {existing_target.name}')
+        return existing_target
 
     with tempfile.TemporaryDirectory(prefix='binaural-') as td:
         td_path = Path(td)
-        wav = td_path / (stem_name + '.wav')
-        decode_audio(source, wav)
-
         core_files = ['vocals.wav', 'drums.wav', 'bass.wav', 'other.wav']
         if not all((demucs_dir / f).exists() for f in core_files):
+            wav = td_path / (stem_name + '.wav')
+            decode_audio(source, wav)
             print(f'Demucs (4-stem): {source.name}', flush=True)
             subprocess.run(['demucs', '-n', DEMUCS_MODEL, '-o', str(DEMUCS_ROOT), str(wav)], check=True)
+        else:
+            print(f'  [Cache] Reusing Demucs stems for {source.name}', flush=True)
 
         stems = {}
         active_core = []
+        n_samples = 0
         for name in CORE_STAGE:
             stereo = load_and_resample_stereo(demucs_dir / f'{name}.wav', fs)
+            n_samples = max(n_samples, len(stereo))
             if has_audio(stereo):
                 stems[name] = stereo
                 active_core.append(name)
@@ -554,99 +818,186 @@ def convert_one(source, playlist, sofa, output_dir, keep_stems):
                 print(f'  [Skip silent core stem]: {name}')
 
         other_stereo = load_and_resample_stereo(demucs_dir / 'other.wav', fs)
+        n_samples = max(n_samples, len(other_stereo))
+        for name in list(stems.keys()):
+            stems[name] = match_length(stems[name], n_samples)
+        other_stereo = match_length(other_stereo, n_samples)
+
         discovered_names = []
         if has_audio(other_stereo):
-            print(f'MuS3D (full-track discovery & separation): {source.name}', flush=True)
-            entries = run_mus3d_full_track(demucs_dir / 'other.wav', mus3d_dir)
-            merged_summary = []
+            entries = None if refresh_mus3d else load_cached_mus3d_entries(mus3d_dir)
+            if entries is not None:
+                print(f'  [Cache] Reusing {len(entries)} MuS3D stem(s) for {source.name}', flush=True)
+            else:
+                if refresh_mus3d:
+                    (mus3d_dir / 'chunk_checkpoint.npz').unlink(missing_ok=True)
+                print(f'MuS3D (full-track discovery & separation): {source.name}', flush=True)
+                entries = run_mus3d_full_track(demucs_dir / 'other.wav', mus3d_dir)
+
+            raw_discovered = {}
+            skipped_bleed = []
             for item in entries:
                 label = item['name']
                 bleed_target = item.get('bleed_target')
+                if bleed_target is not None:
+                    skipped_bleed.append(f'{label} ({bleed_target})')
+                    continue
                 p = Path(item['path'])
                 d_stereo = load_and_resample_stereo(p, fs)
-                if not has_audio(d_stereo):
-                    print(f'  [Skip silent MuS3D stem]: {label}')
-                    continue
+                if has_audio(d_stereo):
+                    raw_discovered[f'other_{label}'] = d_stereo
 
-                if bleed_target is not None:
-                    if bleed_target in stems:
-                        stems[bleed_target] = align_and_add_bleed(stems[bleed_target], d_stereo)
-                    else:
-                        stems[bleed_target] = d_stereo
-                        active_core.append(bleed_target)
-                    merged_summary.append(f'{label} -> {bleed_target}')
-                else:
-                    unique_key = f'other_{label}'
-                    stems[unique_key] = d_stereo
-                    discovered_names.append(unique_key)
+            if skipped_bleed:
+                print('  [Filtered duplicate bleed stems]:', ', '.join(skipped_bleed))
 
-            if merged_summary:
-                print('  [Merged bleed into core zones]:', ', '.join(merged_summary))
-
-            if not discovered_names and not merged_summary:
-                stems['other_fallback'] = other_stereo
-                discovered_names.append('other_fallback')
+            reconstructed_other = sanitize_and_reconstruct_other(raw_discovered, other_stereo, fs)
+            stems.update(reconstructed_other)
+            discovered_names = list(reconstructed_other.keys())
         else:
             print('  [Skip silent core stem]: other')
 
         if not stems:
             raise RuntimeError(f'All separated stems were silent for {source.name}')
 
+        # Hybrid mix: retain the actual stereo master as the front foundation.
+        # Subtract exactly the portion of each estimated stem redistributed to
+        # virtual side/rear/height sources, avoiding doubled instrument energy.
+        original_wav = td_path / 'original-stereo.wav'
+        decode_audio(source, original_wav)
+        front = match_length(load_and_resample_stereo(original_wav, fs), n_samples)
+
+        # Heights are absolute metres above the floor, not elevation angles.
+        # Seated listener ear height: 1.05 m. Stage: 0.75 m above floor.
+        # Front virtual speaker acoustic centre: 1.65 m above floor.
+        ear_height = 1.05
+        front_distance = 5.5
+        front_height = 1.65
+        front_elevation = float(np.degrees(np.arctan2(front_height - ear_height, front_distance)))
+        # Redistribution fractions are conservative starting values, not
+        # source loudness normalization or directional gain compensation.
+        fractions = {'vocals': 0.0, 'bass': 0.10, 'drums': 0.20}
+        default_fraction = 0.30
+        ambient_fraction = 0.15
         song_stage = build_dynamic_stage(active_core, discovered_names)
-        print('  3D Surround Zones:', ', '.join(
-            f'{k} (az={v[0]:+.0f}°±{v[1]/2:.0f}°, el={v[2]:+.0f}°, d={v[3]:.2f}m)'
-            for k, v in song_stage.items()
-        ))
-
-        min_distance = min(v[3] for v in song_stage.values())
-        rendered = []
-
-        for name, (center_az, width_deg, el, distance) in song_stage.items():
-            stem_lr = stems[name]
-            half_w = width_deg / 2.0
-            if abs(wrap_deg(center_az)) > 90.0:
-                az_left = wrap_deg(center_az - half_w)
-                az_right = wrap_deg(center_az + half_w)
+        surround = []
+        dynamic_order = {name: i for i, name in enumerate(discovered_names)}
+        for name, (az, width, _old_el, distance) in song_stage.items():
+            multiple_rows = False
+            if name == 'other_ambient_bed':
+                fraction, height, distance = ambient_fraction, 2.20, 12.0
+            elif name == 'drums':
+                fraction, height, distance = fractions[name], 1.55, 7.5
+            elif name == 'bass':
+                fraction, height, distance = fractions[name], 1.20, 4.2
+            elif name == 'vocals':
+                fraction, height, distance = fractions[name], 1.65, 5.5
             else:
-                az_left = wrap_deg(center_az + half_w)
-                az_right = wrap_deg(center_az - half_w)
+                fraction = default_fraction
+                az, width, distance, height, multiple_rows = ensemble_layout(
+                    dynamic_order[name], len(discovered_names))
+            if fraction <= 0:
+                continue
+            stem = stems[name]
+            # Same sample-aligned stereo component is removed from the front.
+            # Bound temporary memory while subtracting the redistributed part.
+            for offset in range(0, n_samples, max(4096, fs * 3)):
+                stop = min(n_samples, offset + max(4096, fs * 3))
+                front[offset:stop] -= fraction * stem[offset:stop]
+            elevation = float(np.degrees(np.arctan2(height - ear_height, distance)))
+            surround.append((name, stem, az, width, elevation, distance, fraction, height, multiple_rows))
 
-            sub_sources = [
-                (stem_lr[:, 0], az_left, el, distance),
-                (stem_lr[:, 1], az_right, el, distance),
-            ]
+        print(f'  [Hybrid] Front stereo: L=-30 deg, R=+30 deg, height={front_height:.2f}m, '
+              f'listener ears={ear_height:.2f}m, stage=0.75m', flush=True)
+        for name, _stem, az, width, elevation, distance, fraction, height, multiple_rows in surround:
+            print(f'  [Hybrid] {name}: {fraction:.0%} redistributed, az={az:+.0f} deg, '
+                  f'el={elevation:+.1f} deg, height={height:.2f}m, distance={distance:.2f}m, '
+                  f'rows={2 if multiple_rows else 1}', flush=True)
 
-            for ch_sig, sub_az, sub_el, sub_dist in sub_sources:
-                hpair = directional_hrir(ir, interp, delays, fs, sub_az, sub_el, is_minphase)
-                extra = int(round((sub_dist - min_distance) / SPEED * fs))
-                gain = (min_distance / sub_dist) * 0.70710678
-                for ear in range(2):
-                    sig = fftconvolve(ch_sig, hpair[ear]) * gain
-                    rendered.append((ear, extra, sig))
+        # Each source channel is convolved to BOTH ears using the P0135 HRIR.
+        # Never route a left source only to the left ear or vice versa.
+        render_sources = [
+            ('front_left', front[:, 0], -30.0, front_elevation, front_distance, 1.0),
+            ('front_right', front[:, 1], +30.0, front_elevation, front_distance, 1.0),
+        ]
+        for name, stem, az, width, elevation, distance, fraction, height, multiple_rows in surround:
+            # Ensemble-like labels can occupy a near and a far row.
+            # The weights sum to the original redistribution fraction: no duplication.
+            layers = ((0.65, distance, height, 0.0),
+                      (0.35, distance + 3.0, height + 0.45, 9.0)) if multiple_rows else ((1.0, distance, height, 0.0),)
+            for row, (weight, row_distance, row_height, az_offset) in enumerate(layers):
+                row_az = wrap_deg(az + az_offset)
+                row_elevation = float(np.degrees(np.arctan2(row_height - ear_height, row_distance)))
+                half_width = width / 2.0
+                if abs(wrap_deg(row_az)) > 90.0:
+                    left_az, right_az = wrap_deg(row_az - half_width), wrap_deg(row_az + half_width)
+                else:
+                    left_az, right_az = wrap_deg(row_az + half_width), wrap_deg(row_az - half_width)
+                render_sources.append((f'{name}_row{row}_L', stem[:, 0], left_az, row_elevation, row_distance, fraction * weight))
+                render_sources.append((f'{name}_row{row}_R', stem[:, 1], right_az, row_elevation, row_distance, fraction * weight))
 
-        total = max(extra + len(sig) for _, extra, sig in rendered)
-        out = np.zeros((total, 2), dtype=np.float64)
-        for ear, extra, sig in rendered:
-            out[extra:extra + len(sig), ear] += sig
-
-        peak = np.max(np.abs(out))
-        if peak > 0.98:
-            out *= 0.98 / peak
+        min_distance = min(item[4] for item in render_sources)
+        max_distance = max(item[4] for item in render_sources)
+        max_extra = int(round((max_distance - min_distance) / SPEED * fs))
+        max_delay = int(np.ceil(np.max(delays))) if not is_minphase else int(fs * 0.001)
+        capacity = n_samples + ir.shape[-1] + max_delay + max_extra + 128
+        out = np.zeros((capacity, 2), dtype=np.float64)
+        used = 0
+        progress_total = len(render_sources) * 2
+        progress_done = 0
+        print(f'  [Hybrid] Rendering {progress_total} channel/ear convolutions...', flush=True)
+        for name, signal, az, elevation, distance, fraction in render_sources:
+            hpair = directional_hrir(ir, interp, delays, fs, az, elevation, is_minphase)
+            extra = int(round((distance - min_distance) / SPEED * fs))
+            # Existing geometric attenuation is retained; no HRTF/direction
+            # loudness equalization is introduced.
+            gain = ((min_distance / distance) ** 0.25) * 0.70710678 * fraction
+            for ear in range(2):
+                # Convolve short contiguous segments and overlap-add their
+                # complete tails. This is algebraically the same linear FIR
+                # convolution, without full-track FFT temporary buffers.
+                kernel = np.asarray(hpair[ear], dtype=np.float64)
+                chunk_samples = max(4096, fs * 2)
+                chunks = (len(signal) + chunk_samples - 1) // chunk_samples
+                for part, offset in enumerate(range(0, len(signal), chunk_samples), 1):
+                    segment = signal[offset:offset + chunk_samples]
+                    convolved = oaconvolve(segment, kernel)
+                    begin = extra + offset
+                    stop = begin + len(convolved)
+                    if stop > len(out):
+                        raise RuntimeError('Hybrid output exceeds calculated buffer capacity')
+                    out[begin:stop, ear] += convolved * gain
+                    used = max(used, stop)
+                    del convolved
+                    if part == 1 or part % 5 == 0 or part == chunks:
+                        print(f'\r  [Hybrid] Convolution {progress_done + 1}/{progress_total}, '
+                              f'block {part}/{chunks}', end='', flush=True)
+                progress_done += 1
+                print(f'\r  [Hybrid] Rendering: {progress_done}/{progress_total} complete', flush=True)
+        print('', flush=True)
+        # Leave room for the long hall tail after the last direct sound.
+        out = np.pad(out[:used], ((0, int(fs * 2.6)), (0, 0)))
+        print('  [Hybrid] Applying spacious concert-hall ambience and mastering...', flush=True)
+        out = apply_room_glue_and_master(out, fs)
 
         temp_wav = td_path / 'render.wav'
         temp_m4a = td_path / 'render.m4a'
+        print('  [Binaural] Writing PCM and encoding ALAC...', flush=True)
         sf.write(temp_wav, out, fs, format='WAV', subtype='PCM_24')
         encode_alac_with_metadata(temp_wav, source, temp_m4a, fs)
 
         output_dir.mkdir(parents=True, exist_ok=True)
-        os.replace(temp_m4a, target)
+        final_target = output_dir / (source.stem + '.m4a')
+        if existing_target is not None and existing_target != final_target and existing_target.exists():
+            existing_target.unlink()
+        os.replace(temp_m4a, final_target)
+        os.utime(final_target, None)
 
     if not keep_stems:
         shutil.rmtree(demucs_dir, ignore_errors=True)
         shutil.rmtree(mus3d_dir, ignore_errors=True)
 
-    print(f'Rendered (ALAC): {target}')
-    return target
+    print(f'Rendered (ALAC, {final_target.stat().st_size / 1_048_576:.1f} MB): {final_target}')
+    return final_target
 
 
 def audio_files(folder):
@@ -676,16 +1027,17 @@ def select_folder():
         print('Invalid playlist selection. Try again.')
 
 
-def select_songs(folder):
-    """Return a list of selected songs, or None if the user chooses [B] Back."""
+def select_songs(folder, outdir, re_render=False):
     songs = audio_files(folder)
     if not songs:
         print(f'No songs in {folder.name}')
         return []
     while True:
-        print(f'\n{folder.name}: select songs\n[A] Convert all songs\n[B] Back\n[E] Exit')
+        mode_tag = ' [RE-RENDER MODE]' if re_render else ''
+        print(f'\n{folder.name}: select songs{mode_tag}\n[A] Convert all songs\n[B] Back\n[E] Exit')
         for i, p in enumerate(songs, 1):
-            print(f'[{i}] {p.name}')
+            done = ' [converted]' if find_existing_target(outdir, p) is not None else ''
+            print(f'[{i}] {p.name}{done}')
         c = input('\nSelection (e.g. 1,2,3): ').strip()
         if c.lower() == 'e':
             sys.exit(0)
@@ -718,6 +1070,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--sofa', type=Path, default=Path(os.environ.get('P0135_TIMED_SOFA', str(DEFAULT_SOFA))),
                     help='SOFA file path (defaults to P0135_FreeFieldComp_96kHz.sofa or P0135_TIMED_SOFA)')
+    ap.add_argument('--re-render', action='store_true',
+                    help='Overwrite existing .m4a outputs using cached Demucs/MuS3D stems')
+    ap.add_argument('--refresh-mus3d', action='store_true',
+                    help='Rebuild MuS3D cache without per-chunk RMS gain changes')
     ap.add_argument('--delete-stems', action='store_true', help='Remove Demucs and MuS3D stems after successful render')
     args = ap.parse_args()
     for cmd in ('demucs', 'ffmpeg', 'uv'):
@@ -732,14 +1088,14 @@ def main():
         went_back = False
         failures = 0
         for folder in folders:
-            selected = select_songs(folder)
+            outdir = MUSIC / (folder.name + ' [Binaural]')
+            selected = select_songs(folder, outdir, re_render=args.re_render)
             if selected is None:
                 went_back = True
                 break
-            outdir = MUSIC / (folder.name + ' [Binaural]')
             for source in selected:
                 try:
-                    convert_one(source, folder, sofa, outdir, not args.delete_stems)
+                    convert_one(source, folder, sofa, outdir, not args.delete_stems, re_render=args.re_render, refresh_mus3d=args.refresh_mus3d)
                 except Exception as e:
                     failures += 1
                     print(f'ERROR processing {source.name}: {e}', file=sys.stderr)
