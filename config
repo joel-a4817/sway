@@ -114,19 +114,19 @@ input "1386:20983:Wacom_Pen_and_multitouch_sensor_Finger" {
 # User keybinds
 
 # keybinds update
-bindsym --no-repeat $mod+shift+u fullscreen disable; exec $term -T "$popup-update-rebuild" -e bash -lc '~/.config/sway/scripts/updaters/nixos-rebuild.sh'
-bindsym --no-repeat $mod+shift+o fullscreen disable; exec $term -T "$popup-update-clean" -e bash -lc '~/.config/sway/scripts/updaters/nixos-clean.sh'
-bindsym --no-repeat $mod+shift+v fullscreen disable; exec $term -T "$popup-update-dvd" -e bash -lc '~/.config/sway/scripts/updaters/rewrite-dvd-playlist.sh'
-bindsym --no-repeat $mod+shift+t fullscreen disable; exec $term -T "$popup-settime" -e bash -lc '~/.config/sway/scripts/settime.sh; echo; read -n 1 -rsp "Press any key to close..."'
-bindsym --no-repeat $mod+shift+y fullscreen disable; exec $term -T "$popup-update-playlists" -e bash -lc '~/.config/sway/scripts/updaters/update-playlists.sh'
-bindsym --no-repeat $mod+shift+a fullscreen disable; exec $term -T "$popup-update-add_audio_device" -e bash -lc '~/.config/sway/scripts/updaters/add-audio-device.py'
-bindsym --no-repeat $mod+shift+b fullscreen disable; exec $term -T "$popup-update-services" -e bash -lc '/home/joel/.config/sway/scripts/servers/start-servers.sh; echo; read -n 1 -rsp "Press any key to close..."'
-bindsym --locked --no-repeat $mod+Shift+d fullscreen disable; exec bash -lc "/home/joel/.config/sway/scripts/device-lock.py"
+bindsym --no-repeat $mod+shift+u fullscreen disable; exec $term -T "$popup-update-rebuild" -e bash -c '~/.config/sway/scripts/updaters/nixos-rebuild.sh'
+bindsym --no-repeat $mod+shift+o fullscreen disable; exec $term -T "$popup-update-clean" -e bash -c '~/.config/sway/scripts/updaters/nixos-clean.sh'
+bindsym --no-repeat $mod+shift+v fullscreen disable; exec $term -T "$popup-update-dvd" -e bash -c '~/.config/sway/scripts/updaters/rewrite-dvd-playlist.sh'
+bindsym --no-repeat $mod+shift+t fullscreen disable; exec $term -T "$popup-settime" -e bash -c '~/.config/sway/scripts/settime.sh; echo; read -n 1 -rsp "Press any key to close..."'
+bindsym --no-repeat $mod+shift+y fullscreen disable; exec $term -T "$popup-update-playlists" -e bash -c '~/.config/sway/scripts/updaters/update-playlists.sh'
+bindsym --no-repeat $mod+shift+a fullscreen disable; exec $term -T "$popup-update-add_audio_device" -e bash -c 'python3 ~/.config/sway/scripts/updaters/add-audio-device.py'
+bindsym --no-repeat $mod+shift+b fullscreen disable; exec $term -T "$popup-update-services" -e bash -c '/home/joel/.config/sway/scripts/servers/start-servers.sh; echo; read -n 1 -rsp "Press any key to close..."'
+bindsym --locked --no-repeat $mod+Shift+d fullscreen disable; exec bash -c "python3 /home/joel/.config/sway/scripts/device-lock.py"
 bindsym --no-repeat $mod+shift+e fullscreen disable; exec systemctl suspend
 
 #keybinds app
-bindsym --no-repeat $mod+F2 fullscreen disable; exec $term -T "$popup-tuis" -e bash -lc 'clipse'
-bindsym --no-repeat $mod+F1 fullscreen disable; exec $term -T "$popup-tuis" -e bash -lc 'yazi'
+bindsym --no-repeat $mod+F2 fullscreen disable; exec $term -T "$popup-tuis" -e bash -c 'clipse'
+bindsym --no-repeat $mod+F1 fullscreen disable; exec $term -T "$popup-tuis" -e bash -c 'yazi'
 
 bindsym --no-repeat $mod+Mod1+g fullscreen disable; exec glide
 bindsym --no-repeat $mod+Mod1+z fullscreen disable; exec solaar
@@ -136,36 +136,36 @@ bindsym --no-repeat $mod+Mod1+d fullscreen disable; exec vesktop
 bindsym --no-repeat $mod+Mod1+s fullscreen disable; exec signal-desktop
 bindsym --no-repeat $mod+Mod1+m fullscreen disable; exec prismlauncher
 bindsym --no-repeat $mod+Mod1+b fullscreen disable; exec blender
-bindsym --no-repeat $mod+Mod1+y fullscreen disable; exec bash -lc 'appimage-run /home/joel/Downloads/Apps/Antra.AppImage'
+bindsym --no-repeat $mod+Mod1+y fullscreen disable; exec bash -c 'appimage-run /home/joel/Downloads/Apps/Antra.AppImage'
 bindsym --no-repeat $mod+Mod1+v fullscreen disable, exec sonobus
 
-bindsym --no-repeat $mod+Mod5+l fullscreen disable; exec $term -e bash -lc 'prismlauncher --launch "1.21.9(1)"'
-bindsym --no-repeat $mod+Mod5+h fullscreen disable; exec $term -e bash -lc 'prismlauncher --launch "1.21.4"'
-bindsym --no-repeat $mod+Mod5+b fullscreen disable; exec $term -e bash -lc 'prismlauncher --launch "Enhanced Bedwars 1.8.9"'
+bindsym --no-repeat $mod+Mod5+l fullscreen disable; exec $term -e bash -c 'prismlauncher --launch "1.21.9(1)"'
+bindsym --no-repeat $mod+Mod5+h fullscreen disable; exec $term -e bash -c 'prismlauncher --launch "1.21.4"'
+bindsym --no-repeat $mod+Mod5+b fullscreen disable; exec $term -e bash -c 'prismlauncher --launch "Enhanced Bedwars 1.8.9"'
 bindsym --no-repeat $mod+Mod5+p fullscreen disable; exec ~/papercut/pc-client-linux.sh
 
 #wifi
-bindsym --no-repeat $mod+F10 fullscreen disable; exec $term -T "$popup-wifi-select" -e bash -lc '~/.config/sway/scripts/network/wifi-select.sh'
-bindsym --no-repeat $mod+F11 fullscreen disable; exec $term -T "$popup-wifi-toggle" -e bash -lc '~/.config/sway/scripts/network/wifi-toggle.sh'
-bindsym --no-repeat $mod+F9 fullscreen disable; exec $term -T "$popup-wifi-status" -e bash -lc 'nmcli dev status; echo; nmcli dev wifi list; echo; read -n 1 -rsp "Press any key to close..."'
+bindsym --no-repeat $mod+F10 fullscreen disable; exec $term -T "$popup-wifi-select" -e bash -c '~/.config/sway/scripts/network/wifi-select.sh'
+bindsym --no-repeat $mod+F11 fullscreen disable; exec $term -T "$popup-wifi-toggle" -e bash -c '~/.config/sway/scripts/network/wifi-toggle.sh'
+bindsym --no-repeat $mod+F9 fullscreen disable; exec $term -T "$popup-wifi-status" -e bash -c 'nmcli dev status; echo; nmcli dev wifi list; echo; read -n 1 -rsp "Press any key to close..."'
 
 #fastfetch
-bindsym --no-repeat $mod+control+w fullscreen disable; exec $term -T "$popup-f-wifi" -e bash -lc '~/.config/sway/scripts/fastfetch/f-wifi.sh; read -n 1 -rsp "Press any key to close..."'
-bindsym --no-repeat $mod+control+m fullscreen disable; exec $term -T "$popup-f-main" -e bash -lc '~/.config/sway/scripts/fastfetch/f-main.sh; echo; read -n 1 -rsp "Press any key to close..."'
-bindsym --no-repeat $mod+control+i fullscreen disable; exec $term -T "$popup-f-info" -e bash -lc '~/.config/sway/scripts/fastfetch/f-info.sh; echo; read -n 1 -rsp "Press any key to close..."'
-bindsym --no-repeat $mod+control+s fullscreen disable; exec $term -T "$popup-f-system" -e bash -lc '~/.config/sway/scripts/fastfetch/f-system.sh; echo; read -n 1 -rsp "Press any key to close..."'
-bindsym --no-repeat $mod+control+d fullscreen disable; exec $term -T "$popup-f-devices" -e bash -lc '~/.config/sway/scripts/fastfetch/f-devices.sh; echo; read -n 1 -rsp "Press any key to close..."'
-bindsym --no-repeat $mod+control+h fullscreen disable; exec $term -T "$popup-f-hardware" -e bash -lc '~/.config/sway/scripts/fastfetch/f-hardware.sh; echo; read -n 1 -rsp "Press any key to close..."'
-bindsym --no-repeat $mod+control+a fullscreen disable; exec $term -T "$popup-f-aesthetics" -e bash -lc '~/.config/sway/scripts/fastfetch/f-aesthetics.sh; echo; read -n 1 -rsp "Press any key to close..."'
+bindsym --no-repeat $mod+control+w fullscreen disable; exec $term -T "$popup-f-wifi" -e bash -c '~/.config/sway/scripts/fastfetch/f-wifi.sh; read -n 1 -rsp "Press any key to close..."'
+bindsym --no-repeat $mod+control+m fullscreen disable; exec $term -T "$popup-f-main" -e bash -c '~/.config/sway/scripts/fastfetch/f-main.sh; echo; read -n 1 -rsp "Press any key to close..."'
+bindsym --no-repeat $mod+control+i fullscreen disable; exec $term -T "$popup-f-info" -e bash -c '~/.config/sway/scripts/fastfetch/f-info.sh; echo; read -n 1 -rsp "Press any key to close..."'
+bindsym --no-repeat $mod+control+s fullscreen disable; exec $term -T "$popup-f-system" -e bash -c '~/.config/sway/scripts/fastfetch/f-system.sh; echo; read -n 1 -rsp "Press any key to close..."'
+bindsym --no-repeat $mod+control+d fullscreen disable; exec $term -T "$popup-f-devices" -e bash -c '~/.config/sway/scripts/fastfetch/f-devices.sh; echo; read -n 1 -rsp "Press any key to close..."'
+bindsym --no-repeat $mod+control+h fullscreen disable; exec $term -T "$popup-f-hardware" -e bash -c '~/.config/sway/scripts/fastfetch/f-hardware.sh; echo; read -n 1 -rsp "Press any key to close..."'
+bindsym --no-repeat $mod+control+a fullscreen disable; exec $term -T "$popup-f-aesthetics" -e bash -c '~/.config/sway/scripts/fastfetch/f-aesthetics.sh; echo; read -n 1 -rsp "Press any key to close..."'
 
 #screen-record, screenshot
-bindsym --no-repeat $mod+F5 exec bash -lc '~/.config/sway/scripts/screen-capture.sh'
+bindsym --no-repeat $mod+F5 exec bash -c '~/.config/sway/scripts/screen-capture.sh'
 
 #audio device output switch
-bindsym --no-repeat $mod+F7 fullscreen disable; exec $term -T "$popup-media-control" -e bash -lc "/home/joel/.config/sway/scripts/media-control.sh"
+bindsym --no-repeat $mod+F7 fullscreen disable; exec $term -T "$popup-media-control" -e bash -c "/home/joel/.config/sway/scripts/media-control.sh"
 
 #mount dev
-bindsym --no-repeat $mod+F8 fullscreen disable; exec $term -T "$popup-mount" -e bash -lc '/home/joel/.config/sway/scripts/mount/mount-swaynag.sh'
+bindsym --no-repeat $mod+F8 fullscreen disable; exec $term -T "$popup-mount" -e bash -c '/home/joel/.config/sway/scripts/mount/mount-swaynag.sh'
 
 #bg
 
@@ -189,8 +189,8 @@ client.unfocused         $bg      $bg         $fg    $bg        $bg
 client.urgent            #BF616A  #BF616A     $fg    #BF616A    #BF616A
 client.background        $bg
 
-bindsym --locked --no-repeat $mod+F3 exec bash -lc '~/.config/sway/scripts/rotation/toggle-rotate.sh; ~/.config/sway/scripts/rotation/rotation-restore.sh'
-bindsym --locked --no-repeat $mod+F4 exec bash -lc '~/.config/sway/scripts/rotation/toggle-rotate-no-transform.sh; ~/.config/sway/scripts/rotation/rotation-restore.sh'
+bindsym --locked --no-repeat $mod+F3 exec bash -c '~/.config/sway/scripts/rotation/toggle-rotate.sh; ~/.config/sway/scripts/rotation/rotation-restore.sh'
+bindsym --locked --no-repeat $mod+F4 exec bash -c '~/.config/sway/scripts/rotation/toggle-rotate-no-transform.sh; ~/.config/sway/scripts/rotation/rotation-restore.sh'
 
 ### Key bindings
 #
@@ -213,7 +213,7 @@ bindsym --locked --no-repeat $mod+F4 exec bash -lc '~/.config/sway/scripts/rotat
 bindsym --no-repeat --locked $mod+shift+c exec ~/.config/sway/scripts/rotation/rotation-restore.sh
 
     # system off options
-    bindsym --no-repeat $mod+F12 exec bash -lc "~/.config/sway/scripts/device-off.sh"
+    bindsym --no-repeat $mod+F12 exec bash -c "~/.config/sway/scripts/device-off.sh"
 
 #
 # Moving around:
