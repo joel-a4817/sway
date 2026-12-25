@@ -119,7 +119,6 @@ bindsym --no-repeat $mod+shift+o fullscreen disable; exec $term -T "$popup-updat
 bindsym --no-repeat $mod+shift+v fullscreen disable; exec $term -T "$popup-update-dvd" -e bash -lc '~/.config/sway/scripts/updaters/rewrite-dvd-playlist.sh'
 bindsym --no-repeat $mod+shift+t fullscreen disable; exec $term -T "$popup-settime" -e bash -lc '~/.config/sway/scripts/settime.sh; echo; read -n 1 -rsp "Press any key to close..."'
 bindsym --no-repeat $mod+shift+y fullscreen disable; exec $term -T "$popup-update-playlists" -e bash -lc '~/.config/sway/scripts/updaters/update-playlists.sh'
-bindsym --no-repeat $mod+shift+m fullscreen disable; exec $term -T "$popup-update-music" -e bash -lc '~/.config/sway/scripts/updaters/binaural-music-conversion.py'
 bindsym --no-repeat $mod+shift+a fullscreen disable; exec $term -T "$popup-update-add_audio_device" -e bash -lc '~/.config/sway/scripts/updaters/add-audio-device.py'
 bindsym --no-repeat $mod+shift+b fullscreen disable; exec $term -T "$popup-update-services" -e bash -lc '/home/joel/.config/sway/scripts/servers/start-servers.sh; echo; read -n 1 -rsp "Press any key to close..."'
 bindsym --locked --no-repeat $mod+Shift+d fullscreen disable; exec bash -lc "/home/joel/.config/sway/scripts/device-lock.py"
