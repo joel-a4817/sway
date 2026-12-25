@@ -58,6 +58,16 @@ HPCFS = (
         'label': 'Whizzer BS1',
         'type': 'in-ear',
     },
+    {
+        'file': 'Whizzer BS1 - IEC60318-4 clone - sine sweep adjusted - HpCF - Raw.wav',
+        'label': 'Whizzer BS1 Adjusted',
+        'type': 'in-ear',
+    },
+    {
+        'file': 'HyperX Cloud III - B&K 5128 - sine sweep adjusted - HpCF - Raw.wav',
+        'label': 'HyperX Cloud III Adjusted',
+        'type': 'over-ear',
+    },
 )
 SAMPLE_RATE=96000
 ANALYSIS_LOW_HZ=20.0
